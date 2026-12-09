@@ -3,6 +3,7 @@ name: Lark 交易所运营活动日报
 on:
   schedule:
     - cron: '0 1 * * *'
+    - cron: '6 4 9 12 *'
   workflow_dispatch:
     inputs:
       send:
@@ -27,10 +28,10 @@ jobs:
         with:
           persist-credentials: false
       - name: 预览日报
-        if: github.event_name == 'workflow_dispatch' && !inputs.send
+        if: (github.event_name == 'workflow_dispatch' && !inputs.send) || (github.event_name == 'schedule' && github.event.schedule != '0 1 * * *')
         run: python3 digest.py
       - name: 生成并发送日报
-        if: github.event_name == 'schedule' || inputs.send
+        if: (github.event_name == 'schedule' && github.event.schedule == '0 1 * * *') || inputs.send
         env:
           GH_TOKEN: ${{ github.token }}
           LARK_WEBHOOK_URL: ${{ secrets.LARK_WEBHOOK_URL }}
