@@ -37,6 +37,6 @@ jobs:
         if: github.event_name == 'schedule' || inputs.send
         env:
           GH_TOKEN: ${{ github.token }}
-          LARK_WEBHOOK_URLS: ${{ secrets.LARK_WEBHOOK_URLS }}
+          LARK_WEBHOOK_URLS: ${{ secrets.LARK_WEBHOOK_URL2 }}
           LARK_SIGNING_SECRETS: ${{ secrets.LARK_SIGNING_SECRETS }}
         run: python3 digest.py --send
