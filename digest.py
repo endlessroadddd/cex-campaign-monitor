@@ -221,12 +221,19 @@ def fetch_sources(start, end, watermarks):
 
 
 def chinese_title(row):
-    text = (row.get("zh") or "").strip()
-    if text:
-        return text
-    for point in (((row.get("ai") or {}).get("summary") or {}).get("points") or []):
-        if point.get("zh") and PROMOTION.search(point["zh"]):
-            return point["zh"]
+    title = (row.get("zh") or "").strip()
+    if PROMOTION.search(title):
+        return title
+    points = (((row.get("ai") or {}).get("summary") or {}).get("points") or [])
+    snippets = [point.get("zh") or "" for point in points]
+    snippets.append(row.get("desc") or "")
+    for snippet in snippets:
+        for sentence in re.split(r"[。！？\n]", snippet):
+            if ("..." not in sentence and re.search(r"[\u3400-\u9fff]", sentence)
+                    and PROMOTION.search(sentence) and not EXCLUDED.search(sentence)):
+                return sentence.strip()
+    if title:
+        return title
     english = row.get("en") or ""
     feedback = re.search(r"share your ideas.*?win up to ([\d,.]+\s*[A-Z]{2,8})", english, re.I)
     if feedback:
@@ -257,7 +264,8 @@ def activity(row):
     zh = chinese_title(row)
     en = row.get("en") or ""
     first = re.split(r"\n|。|！|？|!|\?\s", zh, maxsplit=1)[0].strip()
-    text = f"{first} {en.splitlines()[0] if en else ''}"
+    original = (row.get("zh") or "").split("\n")[0]
+    text = f"{first} {original} {en.splitlines()[0] if en else ''}"
     summary_type = (((row.get("ai") or {}).get("summary") or {}).get("type"))
     category = (row.get("category") or "").casefold()
     dedicated = category in ("latest_activities", "latest-events", "competitions and promotions")

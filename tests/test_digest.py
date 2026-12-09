@@ -54,6 +54,13 @@ class DigestTests(unittest.TestCase):
         groups, _ = digest.collect([regular, reward])
         self.assertEqual([x["id"] for x in groups["Gate"]], ["Gate:3"])
 
+    def test_campaign_described_inside_listing(self):
+        listing = row("Bybit", "art42", "上线 TESTUSDT 现货交易对",
+                      "https://announcements.bybit.com/article/test-art42",
+                      IN_WINDOW, desc="活动期间交易 TEST，符合条件的用户可瓜分 5,000 USDT 奖励。")
+        groups, _ = digest.collect([listing])
+        self.assertIn("5,000 USDT", groups["Bybit"][0]["title"])
+
     def test_release_window_uses_publication_time(self):
         in_window = row("Gate", 1, "交易奖励", "https://www.gate.com/announcements/article/1",
                         IN_WINDOW, activity_start="2026-12-10T00:00:00Z")
