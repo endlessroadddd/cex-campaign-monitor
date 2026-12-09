@@ -23,6 +23,8 @@ class Page:
 
 
 def stamp(value):
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc)
     if isinstance(value, str) and not value.isdecimal():
         return datetime.fromisoformat(value).astimezone(timezone.utc)
     number = int(value)
@@ -62,6 +64,21 @@ class CatalogTitles(HTMLParser):
         if tag == "a" and self.id:
             self.title[self.id] = "".join(self.parts).strip()
             self.id = None
+
+
+class PlainText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+
+def plain_text(value):
+    parser = PlainText()
+    parser.feed(value or "")
+    return re.sub(r"\s+", " ", " ".join(parser.parts)).strip()
 
 
 def script_object(html, marker):
@@ -331,38 +348,106 @@ def fetch_bingx(get, start, end):
     return results
 
 
-def fetch_zendesk_articles(get, host, locale, section, start, end, exchange):
-    path = f"https://{host}/api/v2/help_center/{locale}/sections/{section}/articles.json"
+def fetch_zendesk_articles(get, host, locale, section, start, end, exchange, scope="sections"):
+    path = f"https://{host}/api/v2/help_center/{locale}/{scope}/{section}/articles.json"
     records = []
     for page in range(1, 21):
-        data = get(path + "?" + urlencode({"page": page, "per_page": 100}), as_json=True)
+        data = get(path + "?" + urlencode({"page": page, "per_page": 100,
+                                          "sort_by": "created_at", "sort_order": "desc"}), as_json=True)
         for article in data["articles"]:
             if article.get("draft"):
                 continue
             published = stamp(article["created_at"])
             if start <= published < end:
                 item = row(exchange, article["id"], article["title"], article["html_url"],
-                           article["created_at"], "official-activities",
-                           updated_at=article.get("updated_at"))
+                           article["created_at"],
+                           "official-activities" if str(article.get("section_id")) in
+                           ("13762039477017", "57068501750297") else "announcement",
+                           desc=plain_text(article.get("body")),
+                           updated_at=article.get("updated_at"),
+                           section_id=article.get("section_id"))
                 records.append(item)
+        if data["articles"] and all(stamp(x["created_at"]) < start for x in data["articles"]):
+            return records
         if page >= data["page_count"]:
             return records
         time.sleep(0.4)
     raise ValueError("Zendesk 公告分页超过上限")
 
 
+def bitunix_center(get, end):
+    """Read the public SSR campaign cards. They do not expose a publication time."""
+    host = "https://www.bitunix.com"
+    html = get(host + "/activity/welfare-center?centerTab=campaign").decode()
+    payload = script_object(html, r"Object\.assign\(window\.__custom__nuxt__payload,\s*")
+    cards = []
+    for key, data in payload.items():
+        if not key.startswith("__welfare-campaign__activity-center-") or not isinstance(data, dict):
+            continue
+        if int(data.get("pages", 1)) > 1:
+            raise PartialCoverage("Bitunix 活动中心存在未读取的分页", cards)
+        for card in data.get("records", []):
+            if card.get("activityStatus") == "EXPIRED":
+                continue
+            code = card.get("activityCode") or card.get("id")
+            link = urljoin(host, card.get("url") or "")
+            if not code or not link.startswith(host + "/activity"):
+                continue
+            item = row("Bitunix", code, card.get("activityName") or card.get("title") or "",
+                       link, end, "activity-center", activity_start=card.get("activityStartTime"),
+                       activity_end=card.get("activityEndTime"), publication_basis="first_seen")
+            item["source"] = "Bitunix 官方活动中心"
+            cards.append(item)
+    return cards
+
+
+def bitunix_known_topic(get, end):
+    """Track a verified official campaign URL absent from the public center cards."""
+    url = "https://www.bitunix.com/activity/basic/DecemberSpecial"
+    html = get(url).decode()
+    match = re.search(r'<script[^>]*id="__NUXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
+    if not match:
+        raise ValueError("Bitunix 独立专题缺少活动数据")
+    values = json.loads(match[1])
+    campaign = next((x for x in values if isinstance(x, dict) and
+                     {"id", "title", "startTime", "endTime", "ruleDescription"} <= x.keys() and
+                     values[x["title"]] == "December Special"), None)
+    if not campaign:
+        raise ValueError("Bitunix December Special 专题缺少活动详情")
+    ends = values[campaign["endTime"]]
+    if stamp(ends) < end:
+        return []
+    item = row("Bitunix", values[campaign["id"]], values[campaign["title"]], url,
+               end, "activity-center", desc=plain_text(values[campaign["ruleDescription"]]),
+               activity_start=values[campaign["startTime"]], activity_end=ends,
+               publication_basis="first_seen")
+    item["source"] = "Bitunix 官方独立活动专题"
+    return [item]
+
+
 def fetch_bitunix(get, start, end):
     rows = []
     failed = []
-    for section in ("13762039477017", "57068501750297"):
+    for scope, section in (("sections", "13762039477017"),
+                           ("sections", "57068501750297"),
+                           ("categories", "13760946490649")):
         try:
             rows.extend(fetch_zendesk_articles(get, "support.bitunix.com", "en-us",
-                                               section, start, end, "Bitunix"))
+                                               section, start, end, "Bitunix", scope))
         except (RuntimeError, ValueError, KeyError, TypeError):
             failed.append(section)
+    try:
+        rows.extend(bitunix_center(get, end))
+    except (RuntimeError, ValueError, KeyError, TypeError) as error:
+        failed.append("activity-center")
+    try:
+        rows.extend(bitunix_known_topic(get, end))
+    except (RuntimeError, ValueError, KeyError, TypeError, IndexError):
+        failed.append("DecemberSpecial")
+    rows = list({item["no"]: item for item in rows}.values())
     if failed:
-        raise PartialCoverage("Bitunix 官方公告栏目部分不可用", rows)
-    raise PartialCoverage("Bitunix 活动与 Earn 公告采集成功，活动中心覆盖尚未验证", rows)
+        raise PartialCoverage("Bitunix 部分官方栏目不可用：" + ", ".join(failed), rows)
+    raise PartialCoverage("Bitunix 公告及公开活动卡片已读取；Token Splash 和用户专属奖励覆盖待核实", rows)
 
 
 def fetch_deepcoin(get, start, end):

@@ -7,7 +7,8 @@ from unittest.mock import Mock, patch
 
 import digest
 from delivery_state import DeliveryState
-from official_sources import bingx_notice_page, fetch_gate, fetch_kucoin, fetch_mexc, Page, paginate, row
+from official_sources import (bingx_notice_page, bitunix_center, fetch_gate,
+                              fetch_kucoin, fetch_mexc, Page, paginate, row)
 
 
 START = datetime.fromisoformat("2026-12-08T01:00:00+00:00")
@@ -18,6 +19,32 @@ HOOK_B = "https://open.larksuite.com/open-apis/bot/v2/hook/example-b"
 
 
 class DigestTests(unittest.TestCase):
+    def test_bitunix_center_reads_real_card_fields_without_inventing_publication(self):
+        html = ('<script>Object.assign(window.__custom__nuxt__payload,'
+                '{"__welfare-campaign__activity-center-ongoing-list-page":'
+                '{"records":[{"activityCode":"ACT42","activityName":"Popular Trading Assets This Week",'
+                '"url":"/activity-static/popular-assets-1209","activityStatus":"ONLINE",'
+                '"activityStartTime":"2026-12-08T10:00:00Z",'
+                '"activityEndTime":"2026-12-15T23:59:59Z"}],"pages":1}});</script>')
+        found = bitunix_center(Mock(return_value=html.encode()), END)
+        self.assertEqual(found[0]["no"], "Bitunix:ACT42")
+        self.assertEqual(found[0]["publication_basis"], "first_seen")
+        self.assertEqual(found[0]["activity_start"], "2026-12-08T10:00:00Z")
+        self.assertEqual(found[0]["source_url"],
+                         "https://www.bitunix.com/activity-static/popular-assets-1209")
+
+    def test_bitunix_english_reward_is_summarized_and_listing_is_excluded(self):
+        reward = row("Bitunix", 1, "Bitunix SEPA Deposit Bonus: Get Cashback on Your First EUR Deposit",
+                     "https://support.bitunix.com/hc/en-us/articles/1", IN_WINDOW,
+                     "official-activities", desc="Deposit EUR to receive cashback.")
+        listing = row("Bitunix", 2, "Bitunix to Launch ABCUSDT in Perpetual Futures",
+                      "https://support.bitunix.com/hc/en-us/articles/2", IN_WINDOW,
+                      "announcement", desc="Follow us for rewards and campaigns.")
+        groups, missing = digest.collect([listing, reward])
+        self.assertEqual(len(groups["Bitunix"]), 1)
+        self.assertIn("首充返现", groups["Bitunix"][0]["title"])
+        self.assertFalse(missing)
+
     def test_gate_api_pagination_and_timestamp(self):
         get = Mock(return_value={"data": {"total": 1, "list": [
             {"id": 1, "url": "/announcements/article/1", "title": "Gate 交易赛瓜分奖励",

@@ -248,6 +248,28 @@ def chinese_title(row):
     feedback = re.search(r"share your ideas.*?win up to ([\d,.]+\s*[A-Z]{2,8})", english, re.I)
     if feedback:
         return f"{row['exchange']} 征集产品建议，参与者最高可获 {feedback.group(1)} 奖励"
+    # Only translate mechanisms that are explicit in the official title.
+    # Unknown English copy remains unresolved for later review.
+    amount = re.search(r"(?:up to |win |share |get |earn )(?:over )?([\d,.]+\s*(?:USDT|USD|EUR|%|U))", english, re.I)
+    reward = f"，最高可获 {amount.group(1)} 奖励" if amount else ""
+    patterns = (
+        (r"sepa.*(?:first.*deposit|deposit.*bonus|cashback)", "推出 SEPA 首充返现活动"),
+        (r"(?:first|new user|newcomer|welcome).*(?:deposit|bonus|reward)", "推出新客充值奖励活动"),
+        (r"(?:trading|trade).*(?:competition|challenge|showdown|tournament|campaign)", "推出交易挑战赛"),
+        (r"(?:spot).*(?:airdrop)", "推出现货空投活动"),
+        (r"(?:deposit).*(?:bonus|reward|cashback)", "推出充值奖励活动"),
+        (r"(?:earn).*(?:apr|rates?|promotion)|(?:apr|rates?).*(?:earn)", "推出限时理财加息活动"),
+        (r"(?:invite|referral).*(?:reward|bonus|campaign)", "推出邀请奖励活动"),
+        (r"popular trading assets this week", "推出本周热门资产交易活动"),
+    )
+    for pattern, translated in patterns:
+        if re.search(pattern, english, re.I):
+            return f"{row['exchange']} {translated}{reward}"
+    if row.get("exchange") == "Bitunix" and english == "December Special":
+        detail = row.get("desc") or ""
+        limit = re.search(r"up to\s+([\d,.]+\s*USDT)", detail, re.I)
+        if "Deposit" in detail and "Trade" in detail and limit:
+            return f"Bitunix 推出12月充值及交易奖励活动，最高可获 {limit.group(1)} 奖励"
     return ""
 
 
@@ -275,15 +297,22 @@ def activity(row):
     en = row.get("en") or ""
     first = re.split(r"\n|。|！|？|!|\?\s", zh, maxsplit=1)[0].strip()
     original = (row.get("zh") or "").split("\n")[0]
-    text = f"{first} {original} {en.splitlines()[0] if en else ''}"
+    description = (row.get("desc") or "")[:1200]
+    text = f"{first} {original} {en.splitlines()[0] if en else ''} {description}"
     summary_type = (((row.get("ai") or {}).get("summary") or {}).get("type"))
     if row.get("exchange") == "Bitunix" and re.search(
-            r"after.party|vip night|conference|offline|co.hosts|recap|brand", en, re.I):
+            r"after.party|vip night|conference|offline|co.hosts|recap|brand|first cfd event", en, re.I):
+        return None
+    if row.get("exchange") == "Bitunix" and re.search(
+            r"wallet maintenance|to launch .*perpetual|to list |to delist |tick size|cash dividend settlement",
+            en, re.I):
         return None
     category = (row.get("category") or "").casefold()
-    dedicated = category in ("latest_activities", "latest-events", "competitions and promotions", "activities")
+    dedicated = category in ("latest_activities", "latest-events", "competitions and promotions",
+                             "activities", "official-activities", "activity-center")
     if EXCLUDED.search(text) or not (PROMOTION.search(text)
-            or ((summary_type == "campaign" or dedicated) and CAMPAIGN.search(text))):
+            or ((summary_type == "campaign" or dedicated) and CAMPAIGN.search(text))
+            or (category == "activity-center" and first)):
         return None
 
     encoded = urlsplit(url)
@@ -557,6 +586,16 @@ def main():
 
     watermarks = state.data["watermarks"] if args.send else {}
     rows, successful = fetch_sources(start, end, watermarks)
+    center = [item for item in rows if item.get("publication_basis") == "first_seen"]
+    previous_ids = state.data.get("source_ids", {}).get("Bitunix:activity-center")
+    seen_ids = {item["no"] for item in center}
+    if previous_ids is None:
+        print(f"Bitunix 活动中心建立基线：{len(seen_ids)} 条；没有发布时间，不作为当天新增")
+        rows = [item for item in rows if item.get("publication_basis") != "first_seen"]
+    else:
+        rows = [item for item in rows if item.get("publication_basis") != "first_seen"
+                or item["no"] not in previous_ids]
+        print(f"Bitunix 活动中心首次发现：{len(seen_ids - set(previous_ids))} 条")
     groups, unresolved = collect(rows, state.reserved_keys() if args.send else ())
     for item in unresolved:
         print(f"{item['exchange']} {item['id']} {item['reason']}")
@@ -594,6 +633,9 @@ def main():
             state.data["watermarks"][source] = watermark
     state.data["unresolved"] = [x for x in state.data["unresolved"] + unresolved
                                 if datetime.fromisoformat(x["time"]) >= end - timedelta(days=7)][-250:]
+    if args.send and center:
+        state.data.setdefault("source_ids", {})["Bitunix:activity-center"] = sorted(
+            set(previous_ids or ()) | seen_ids)[-500:]
     cutoff = (end - timedelta(days=90)).date().isoformat()
     state.data["days"] = {key: val for key, val in days.items() if key >= cutoff}
     state.save()
