@@ -533,6 +533,8 @@ def main():
     if args.send and args.dry_run:
         parser.error("--send 和 --dry-run 不能同时指定")
     targets = webhook_targets() if args.send else {}
+    if args.send:
+        print(f"已加载 {len(targets)} 个 Lark 群组")
     start, end = window(run_time())
     state = DeliveryState()
     day = end.date().isoformat()
@@ -585,7 +587,10 @@ def main():
             return
         days[day] = {"status": "empty"}
 
-    state.data["watermarks"].update(successful)
+    for source, watermark in successful.items():
+        previous = state.data["watermarks"].get(source)
+        if previous is None or datetime.fromisoformat(previous) < end:
+            state.data["watermarks"][source] = watermark
     state.data["unresolved"] = [x for x in state.data["unresolved"] + unresolved
                                 if datetime.fromisoformat(x["time"]) >= end - timedelta(days=7)][-250:]
     cutoff = (end - timedelta(days=90)).date().isoformat()
