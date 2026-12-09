@@ -331,6 +331,44 @@ def fetch_bingx(get, start, end):
     return results
 
 
+def fetch_zendesk_articles(get, host, locale, section, start, end, exchange):
+    path = f"https://{host}/api/v2/help_center/{locale}/sections/{section}/articles.json"
+    records = []
+    for page in range(1, 21):
+        data = get(path + "?" + urlencode({"page": page, "per_page": 100}), as_json=True)
+        for article in data["articles"]:
+            if article.get("draft"):
+                continue
+            published = stamp(article["created_at"])
+            if start <= published < end:
+                item = row(exchange, article["id"], article["title"], article["html_url"],
+                           article["created_at"], "official-activities",
+                           updated_at=article.get("updated_at"))
+                records.append(item)
+        if page >= data["page_count"]:
+            return records
+        time.sleep(0.4)
+    raise ValueError("Zendesk 公告分页超过上限")
+
+
+def fetch_bitunix(get, start, end):
+    rows = []
+    failed = []
+    for section in ("13762039477017", "57068501750297"):
+        try:
+            rows.extend(fetch_zendesk_articles(get, "support.bitunix.com", "en-us",
+                                               section, start, end, "Bitunix"))
+        except (RuntimeError, ValueError, KeyError, TypeError):
+            failed.append(section)
+    if failed:
+        raise PartialCoverage("Bitunix 官方公告栏目部分不可用", rows)
+    raise PartialCoverage("Bitunix 活动与 Earn 公告采集成功，活动中心覆盖尚未验证", rows)
+
+
+def fetch_deepcoin(get, start, end):
+    raise PartialCoverage("Deepcoin 官网拒绝访问，旧公告接口尚未确认自动采集许可", [])
+
+
 def paginate(fetch_page, start, end):
     records = []
     seen = set()
@@ -354,5 +392,5 @@ def paginate(fetch_page, start, end):
 FETCHERS = {
     "Binance": fetch_binance, "OKX": fetch_okx, "Bybit": fetch_bybit,
     "Gate": fetch_gate, "MEXC": fetch_mexc, "Bitget": fetch_bitget,
-    "KuCoin": fetch_kucoin, "BingX": fetch_bingx,
+    "Bitunix": fetch_bitunix, "Deepcoin": fetch_deepcoin,
 }

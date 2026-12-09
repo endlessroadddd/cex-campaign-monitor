@@ -32,8 +32,8 @@ EXCHANGES = {
     "Gate": (("gate ", "gate.io "), ("gate.com", "gate.io"), ("gate", "gate_io")),
     "MEXC": (("mexc ",), ("mexc.com",), ("mexcofficial",)),
     "Bitget": (("bitget ",), ("bitget.com",), ("bitgetglobal",)),
-    "KuCoin": (("kucoin ",), ("kucoin.com",), ("kucoincom",)),
-    "BingX": (("bingx ",), ("bingx.com",), ("bingxofficial",)),
+    "Bitunix": (("bitunix ",), ("bitunix.com",), ("bitunixofficial",)),
+    "Deepcoin": (("deepcoin ",), ("deepcoin.com", "deepcoin.zendesk.com"), ("deepcoin_news",)),
 }
 PROMOTION = re.compile(
     r"空投|交易赛|竞赛|大赛|锦标赛|交易挑战|交易競賽|競賽|大賽|挑戰賽|瓜分|奖池|獎池|奖励|獎勵|返现|返現|返佣|返傭|激励计划|限时加息|限時加息|抽奖|抽獎|"
@@ -277,6 +277,9 @@ def activity(row):
     original = (row.get("zh") or "").split("\n")[0]
     text = f"{first} {original} {en.splitlines()[0] if en else ''}"
     summary_type = (((row.get("ai") or {}).get("summary") or {}).get("type"))
+    if row.get("exchange") == "Bitunix" and re.search(
+            r"after.party|vip night|conference|offline|co.hosts|recap|brand", en, re.I):
+        return None
     category = (row.get("category") or "").casefold()
     dedicated = category in ("latest_activities", "latest-events", "competitions and promotions", "activities")
     if EXCLUDED.search(text) or not (PROMOTION.search(text)

@@ -100,13 +100,6 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(state.reserved_keys(), {"url:example"})
         self.assertEqual(state.data["days"]["2026-12-09"]["status"], "pending")
 
-    def test_kucoin_official_listing_campaign(self):
-        get = Mock(return_value={"success": True, "totalPage": 1, "items": [
-            {"id": 42, "title": "KuCoin TEST 上線活動：送出 1,000 TEST 獎勵",
-             "path": "/campaign-42", "publish_ts": 1796729571}]})
-        groups, _ = digest.collect(fetch_kucoin(get, START, END))
-        self.assertEqual(groups["KuCoin"][0]["link"], "https://www.kucoin.com/announcement/campaign-42")
-
     def test_bingx_decodes_embedded_announcement(self):
         data = [{"sections": 1, "articles": 2, "total": 3}, [], ["Reactive", 4], 1, [5],
                 ["null", "articleId", 6, "title", 7, "createTime", 8],
@@ -117,14 +110,14 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(rows[0], {"articleId": 42, "title": "BingX 限時空投", "createTime": IN_WINDOW})
 
     def test_card_section_and_only_checked_zero_sources(self):
-        activity = row("BingX", 9, "空投 **活动**", "https://bingx.com/zh-tc/support/articles/9", IN_WINDOW)
+        activity = row("Bitunix", 9, "空投 **活动**", "https://support.bitunix.com/hc/en-us/articles/9", IN_WINDOW)
         groups, _ = digest.collect([activity])
-        payload = digest.payload_for(START, END, groups, checked={"BingX", "OKX", "Bybit", "KuCoin"})
+        payload = digest.payload_for(START, END, groups, checked={"Bitunix", "OKX", "Bybit", "Deepcoin"})
         self.assertEqual(payload["msg_type"], "interactive")
         elements = payload["card"]["elements"]
-        self.assertIn("[官方原文](https://bingx.com/zh-tc/support/articles/9)", elements[2]["text"]["content"])
+        self.assertIn("[官方原文](https://support.bitunix.com/hc/en-us/articles/9)", elements[2]["text"]["content"])
         self.assertIn(r"\*\*活动\*\*", elements[2]["text"]["content"])
-        self.assertEqual(elements[-1]["elements"][0]["content"], "已查无新增：OKX、Bybit、KuCoin")
+        self.assertEqual(elements[-1]["elements"][0]["content"], "已查无新增：OKX、Bybit、Deepcoin")
 
     def test_empty_digest_never_sends(self):
         state = Mock()
