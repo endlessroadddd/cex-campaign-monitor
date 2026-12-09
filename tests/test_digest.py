@@ -1,0 +1,97 @@
+from datetime import datetime, timezone
+from io import StringIO
+import json
+import unittest
+from unittest.mock import Mock, patch
+
+import digest
+from delivery_state import DeliveryState
+from official_sources import fetch_gate, fetch_mexc, Page, paginate, row
+
+
+START = datetime.fromisoformat("2026-12-08T01:00:00+00:00")
+END = datetime.fromisoformat("2026-12-09T01:00:00+00:00")
+IN_WINDOW = "2026-12-08T11:32:51Z"
+
+
+class DigestTests(unittest.TestCase):
+    def test_gate_api_pagination_and_timestamp(self):
+        get = Mock(return_value={"data": {"total": 1, "list": [
+            {"id": 1, "url": "/announcements/article/1", "title": "Gate 交易赛瓜分奖励",
+             "release_timestamp": "1796729571", "cate_id": 32, "brief": "交易奖池"}]}})
+        activity = fetch_gate(get, START, END)[0]
+        self.assertEqual(activity["source_url"], "https://www.gate.com/announcements/article/1")
+        self.assertEqual(activity["category"], "32")
+
+    def test_mexc_recovers_known_missed_campaign(self):
+        get = Mock(side_effect=[
+            {"data": [{"id": 15425930840825, "name": "Latest Events"}]},
+            {"data": {"pageCount": 1, "results": [
+                {"id": 17827791540193, "routerUrl": "/announcements/17827791540193",
+                 "title": "Build a Better MEXC: Share Your Ideas & Win Up to 2,100 USDT",
+                 "createdAt": IN_WINDOW}]}}
+        ])
+        groups, missing = digest.collect(fetch_mexc(get, START, END))
+        self.assertFalse(missing)
+        self.assertIn("2,100 USDT", groups["MEXC"][0]["title"])
+        self.assertEqual(groups["MEXC"][0]["id"], "MEXC:17827791540193")
+
+    def test_multilingual_and_persistent_dedup(self):
+        source = row("MEXC", 42, "MEXC 推出交易赛，最高赢 100 USDT",
+                     "https://www.mexc.com/announcements/42", IN_WINDOW)
+        zh = row("MEXC", 420, "MEXC 新的交易競賽，領取 100 USDT 獎勵",
+                 "https://www.mexc.com/zh-TW/announcements/article/trading-42", IN_WINDOW)
+        groups, _ = digest.collect([source, zh])
+        self.assertEqual(len(groups["MEXC"]), 1)
+        resent, _ = digest.collect([zh], groups["MEXC"][0]["keys"])
+        self.assertFalse(resent)
+
+    def test_listing_with_reward_is_kept_but_regular_listing_is_excluded(self):
+        regular = row("Gate", 2, "Gate 将上线 HELLO", "https://www.gate.com/announcements/article/2", IN_WINDOW)
+        reward = row("Gate", 3, "Gate 上线 TEST 并举办交易赛，瓜分 1,000 USDT",
+                     "https://www.gate.com/announcements/article/3", IN_WINDOW)
+        groups, _ = digest.collect([regular, reward])
+        self.assertEqual([x["id"] for x in groups["Gate"]], ["Gate:3"])
+
+    def test_release_window_uses_publication_time(self):
+        in_window = row("Gate", 1, "交易奖励", "https://www.gate.com/announcements/article/1",
+                        IN_WINDOW, activity_start="2026-12-10T00:00:00Z")
+        boundary = row("Gate", 2, "交易奖励", "https://www.gate.com/announcements/article/2", END.isoformat())
+        self.assertEqual(paginate(lambda _: Page([in_window, boundary], False), START, END), [in_window])
+        self.assertEqual(digest.window(datetime(2026, 12, 9, 1, 25, tzinfo=timezone.utc)), (START, END))
+
+    @patch("digest.time.sleep")
+    @patch("digest.http", side_effect=[b'{"code":11232}\n200', b'{"code":0}\n200'])
+    def test_lark_retries_explicit_throttle(self, post, _sleep):
+        digest.send("https://open.larksuite.com/test", {"msg_type": "post"}, "signing-key")
+        self.assertEqual(post.call_count, 2)
+        self.assertIn("sign", json.loads(post.call_args.args[1]))
+
+    @patch("digest.http", return_value=b'bad response\n502')
+    def test_ambiguous_result_is_not_retried(self, post):
+        with self.assertRaises(RuntimeError):
+            digest.send("https://open.larksuite.com/test", {"msg_type": "post"}, "")
+        post.assert_called_once()
+
+    def test_pending_delivery_is_reserved_without_marking_sent(self):
+        with patch("delivery_state.os.environ", {}):
+            state = DeliveryState()
+        state.data["days"]["2026-12-09"] = {"status": "pending", "keys": ["url:example"]}
+        self.assertEqual(state.reserved_keys(), {"url:example"})
+        self.assertEqual(state.data["days"]["2026-12-09"]["status"], "pending")
+
+    def test_empty_digest_never_sends(self):
+        state = Mock()
+        state.data = {"days": {}, "watermarks": {}, "unresolved": []}
+        state.legacy_sent.return_value = False
+        state.reserved_keys.return_value = set()
+        with patch("sys.argv", ["digest.py", "--send"]), patch("digest.webhook_url", return_value="secret"), \
+                patch("digest.DeliveryState", return_value=state), patch("digest.fetch_sources", return_value=([], {})), \
+                patch("digest.send") as send, patch("sys.stdout", new_callable=StringIO):
+            digest.main()
+        send.assert_not_called()
+        state.save.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

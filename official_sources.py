@@ -1,0 +1,254 @@
+"""Read-only exchange announcement adapters. Timestamps are publication times."""
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from html import unescape
+from html.parser import HTMLParser
+import json
+import re
+import time
+from urllib.parse import urlencode, urljoin
+
+
+class PartialCoverage(RuntimeError):
+    def __init__(self, message, rows):
+        super().__init__(message)
+        self.rows = rows
+
+
+@dataclass(frozen=True)
+class Page:
+    rows: list
+    more: bool
+    sorted: bool = True
+
+
+def stamp(value):
+    if isinstance(value, str) and not value.isdecimal():
+        return datetime.fromisoformat(value).astimezone(timezone.utc)
+    number = int(value)
+    return datetime.fromtimestamp(number / 1000 if number > 10**11 else number, timezone.utc)
+
+
+def row(name, id_, title, link, published, category="", **extra):
+    return dict(no=f"{name}:{id_}", source=f"{name} 官方公告", exchange=name,
+                time=stamp(published).isoformat(), source_url=link,
+                zh=unescape(title) if re.search(r"[\u3400-\u9fff]", title) else "",
+                en=unescape(title) if not re.search(r"[\u3400-\u9fff]", title) else "",
+                category=category, official=True,
+                collected_at=datetime.now(timezone.utc).isoformat(), **extra)
+
+
+class CatalogTitles(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.id = None
+        self.title = {}
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self.id = None
+            match = re.fullmatch(r"/zh-CN/support/announcement/detail/([a-f0-9]{32})",
+                                 dict(attrs).get("href", ""))
+            if match:
+                self.id = match[1]
+                self.parts = []
+
+    def handle_data(self, data):
+        if self.id:
+            self.parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.id:
+            self.title[self.id] = "".join(self.parts).strip()
+            self.id = None
+
+
+def script_object(html, marker):
+    match = re.search(marker, html)
+    if not match:
+        raise ValueError("公告页面缺少预期结构")
+    return json.JSONDecoder().raw_decode(html[match.end():].lstrip())[0]
+
+
+def fetch_binance(get, start, end):
+    host = "https://www.binance.com"
+    titles = CatalogTitles()
+    try:
+        titles.feed(get(host + "/zh-CN/support/announcement/list/93").decode())
+    except (ValueError, RuntimeError):
+        print("Binance 中文目录暂不可用")
+    path = host + "/bapi/apex/v1/public/apex/cms/article/list/query"
+
+    def page(n):
+        data = get(path + "?" + urlencode(dict(type=1, pageNo=n, pageSize=50)), as_json=True)
+        catalogs = data["data"]["catalogs"]
+        rows = []
+        for catalog in catalogs:
+            for entry in catalog["articles"]:
+                code = entry["code"]
+                item = row("Binance", code, entry["title"],
+                           f"{host}/en/support/announcement/detail/{code}",
+                           entry["releaseDate"], catalog["catalogName"])
+                item["zh"] = titles.title.get(code, item["zh"])
+                rows.append(item)
+        return Page(rows, any(len(c["articles"]) == 50 for c in catalogs), False)
+
+    return paginate(page, start, end)
+
+
+def fetch_gate(get, start, end):
+    def page(n):
+        data = get("https://api.gateio.ws/api/v4/ann/list_article",
+                   payload=dict(page=str(n), size="50", lang="cn", pinned=0), as_json=True)["data"]
+        rows = [row("Gate", x["id"], x["title"], urljoin("https://www.gate.com/zh", x["url"]),
+                    x["release_timestamp"], str(x["cate_id"]), desc=x.get("brief"),
+                    pinned=bool(x.get("is_top"))) for x in data["list"]]
+        return Page(rows, bool(rows) and n * 50 < int(data["total"]))
+
+    return paginate(page, start, end)
+
+
+def fetch_bybit(get, start, end):
+    host = "https://announcements.bybit.com"
+    url = "https://api.bybit.com/v5/announcements/index?"
+    try:
+        def public(n):
+            query = urlencode(dict(locale="zh-TW", type="latest_activities", limit=50, page=n))
+            data = get(url + query, as_json=True)
+            if data["retCode"] != 0:
+                raise ValueError("Bybit 公告 API 返回错误")
+            records = data["result"]["list"]
+            rows = [row("Bybit", x["url"].rstrip("/").split("-")[-1], x["title"],
+                        x["url"], x["publishTime"], "latest_activities",
+                        desc=x.get("description"), activity_start=x.get("startDateTimestamp"),
+                        activity_end=x.get("endDateTimestamp")) for x in records]
+            return Page(rows, n * 50 < int(data["result"]["total"]))
+        campaigns = paginate(public, start, end)
+    except (RuntimeError, ValueError, KeyError, TypeError):
+        print("Bybit 公告 API 不可用，使用官网公告索引")
+        campaigns = []
+
+    def website(n):
+        data = get("https://api2.bybit.com/announcements/api/search/v1/index/announcement-posts_zh-TW",
+                   payload={"data": {"query": "", "page": n - 1, "hitsPerPage": 50}},
+                   as_json=True)["result"]
+        rows = [row("Bybit", x["url"].rstrip("/").split("-")[-1], x["title"], urljoin(host, x["url"]),
+                    x["publish_time"], x["category"]["key"], desc=x.get("description"),
+                    activity_start=x.get("start_date_timestamp"), activity_end=x.get("end_date_timestamp"),
+                    pinned=bool(x.get("is_top"))) for x in data["hits"] if x.get("publish_time")]
+        return Page(rows, n * 50 < int(data["nbHits"]), False)
+
+    try:
+        return campaigns + paginate(website, start, end)
+    except (RuntimeError, ValueError, KeyError, TypeError):
+        if campaigns:
+            print("Bybit 官网公告索引部分不可用")
+            return campaigns
+        raise
+
+
+def fetch_mexc(get, start, end):
+    host = "https://www.mexc.com"
+    base = host + "/help/announce/api/en-US/section/"
+    sections = get(base + "360000254192/sections", as_json=True)["data"]
+    ids = {x["name"]: x["id"] for x in sections}
+    campaigns = []
+    for name in ("Latest Events", "MX Exclusives", "0 Fees", "New Listings"):
+        if name not in ids:
+            continue
+        def page(n):
+            endpoint = f"{base}{ids[name]}/articles?page={n}&perPage=20"
+            data = get(endpoint, as_json=True)["data"]
+            rows = [row("MEXC", x["id"], x["title"], urljoin(host, x["routerUrl"]),
+                        x["createdAt"], name, pinned=bool(x.get("top"))) for x in data["results"]]
+            return Page(rows, n < int(data["pageCount"]))
+        campaigns.extend(paginate(page, start, end))
+    if "Latest Events" not in ids:
+        raise ValueError("MEXC 活动分类缺失")
+    return campaigns
+
+
+def fetch_okx(get, start, end):
+    host = "https://www.okx.com"
+    def page(n):
+        url = host + "/zh-hans/help/section/latest-events" + (f"/page/{n}" if n > 1 else "")
+        html = get(url).decode()
+        match = re.search(r'<script[^>]*data-id="__app_data_for_ssr__"[^>]*>\s*', html)
+        if match:
+            doc = json.JSONDecoder().raw_decode(html[match.end():])[0]
+            data = doc["appContext"]["initialProps"]["sectionData"]["articleList"]
+        else:
+            wrapper = re.search(r'parseData\(\s*(?="\{\\"appContext)', html)
+            if not wrapper:
+                raise ValueError("OKX 活动页缺少发布数据")
+            encoded = json.JSONDecoder().raw_decode(html[wrapper.end():])[0]
+            doc = json.loads(encoded)
+            data = doc["appContext"]["initialProps"]["sectionData"]["articleList"]
+        rows = [row("OKX", x["slug"], x["title"], host + "/zh-hans/help/" + x["slug"],
+                    x["publishTime"], "latest-events") for x in data["list"]]
+        return Page(rows, n * int(data["pageSize"]) < int(data["total"]))
+    try:
+        return paginate(page, start, end)
+    except (RuntimeError, ValueError, KeyError, TypeError):
+        print("OKX 活动页面不可用，检查官方公告 API")
+        data = get(host + "/api/v5/support/announcements", as_json=True)
+        rows = [row("OKX", x["url"], x["title"], x["url"], x["pTime"], x["annType"])
+                for group in data["data"] for x in group["details"]]
+        raise PartialCoverage("OKX 活动栏目不可用，公共公告 API 仅提供部分覆盖",
+                              [x for x in rows if start <= stamp(x["time"]) < end])
+
+
+def fetch_bitget(get, start, end):
+    host = "https://www.bitget.com"
+    def page(n):
+        url = host + "/zh-CN/support/sections/4413154768537" + (f"/{n}" if n > 1 else "")
+        html = get(url).decode()
+        state = script_object(html, r"window\.__ZEUS_REACT_QUERY_STATE__\s*=\s*")
+        data = next(q["state"]["data"]["sectionArticle"] for q in state["queries"]
+                    if q["queryKey"][0] == "sections")
+        rows = [row("Bitget", x["contentId"], x["title"],
+                    host + "/zh-CN/support/articles/" + str(x["contentId"]),
+                    x["showTime"], "competitions and promotions",
+                    pinned=bool(x.get("topContent"))) for x in data["items"]]
+        return Page(rows, bool(re.search(r'rel="next"', html)))
+    try:
+        return paginate(page, start, end)
+    except (RuntimeError, ValueError, KeyError, TypeError, StopIteration):
+        print("Bitget 活动页面不可用，改查官方公告 API")
+        query = urlencode(dict(language="zh_CN", startTime=int(start.timestamp()*1000),
+                               endTime=int(end.timestamp()*1000)))
+        url = "https://api.bitget.com/api/v3/public/annoucements?" + query
+        data = get(url, as_json=True)
+        if data["code"] != "00000":
+            raise ValueError("Bitget 公告 API 返回错误")
+        rows = [row("Bitget", x["annId"], x["annTitle"], x["annUrl"], x["cTime"], x["annType"])
+                for x in data["data"]]
+        raise PartialCoverage("Bitget 活动栏目不可用，官方公告 API 仅提供部分覆盖",
+                              [x for x in rows if start <= stamp(x["time"]) < end])
+
+
+def paginate(fetch_page, start, end):
+    records = []
+    seen = set()
+    for n in range(1, 13):
+        result = fetch_page(n)
+        signature = tuple(x["no"] for x in result.rows)
+        if signature in seen:
+            raise ValueError("活动分页返回重复页面")
+        seen.add(signature)
+        records.extend(x for x in result.rows if start <= stamp(x["time"]) < end)
+        times = [stamp(x["time"]) for x in result.rows if not x.get("pinned")]
+        if not result.more or not result.rows or (times and result.sorted and max(times) < start):
+            return records
+        # The index is not strictly chronological. Read several pages past the boundary.
+        if not result.sorted and n >= 3 and times and max(times) < start:
+            return records
+        time.sleep(0.4)
+    raise ValueError("活动分页达到上限，无法确认覆盖完整")
+
+
+FETCHERS = {
+    "Binance": fetch_binance, "OKX": fetch_okx, "Bybit": fetch_bybit,
+    "Gate": fetch_gate, "MEXC": fetch_mexc, "Bitget": fetch_bitget,
+}

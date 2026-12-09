@@ -2,6 +2,7 @@
 import argparse
 import base64
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from html.parser import HTMLParser
@@ -15,10 +16,13 @@ import time
 import unicodedata
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
+from delivery_state import DeliveryState
+from official_sources import FETCHERS, PartialCoverage
+
 BEIJING = timezone(timedelta(hours=8))
 EQN = "https://api.eqn.news"
 BINANCE = "https://www.binance.com"
-TITLE = "交易所运营活动日报"
+TITLE = "交易所竞品活动日报"
 EXCHANGES = {
     "Binance": (("binance ", "binance."), ("binance.com",), ("binance", "binancewallet", "binancealpha")),
     "OKX": (("okx ",), ("okx.com",), ("okx", "okxweb3")),
@@ -28,33 +32,36 @@ EXCHANGES = {
     "Bitget": (("bitget ",), ("bitget.com",), ("bitgetglobal",)),
 }
 PROMOTION = re.compile(
-    r"空投|交易赛|竞赛|大赛|锦标赛|交易挑战|交易竞赛|瓜分|奖池|奖励|返现|返佣|"
+    r"空投|交易赛|竞赛|大赛|锦标赛|交易挑战|交易競賽|競賽|大賽|挑戰賽|瓜分|奖池|獎池|奖励|獎勵|返现|返現|返佣|返傭|激励计划|限时加息|限時加息|抽奖|抽獎|"
     r"手续费(?:优惠|折扣|减免)|免(?:交易)?手续费|零(?:交易)?手续费|限时优惠|"
-    r"签到|邀请计划|福利|认购|双币投资限时|"
-    r"airdrop|competition|tournament|giveaway|prize pool|\brewards?\b|cashback|"
+    r"签到|邀请计划|福利|认购|双币投资限时|專屬獎|新客獎|新人獎|限時優惠|手續費折扣|佣金返還|"
+    r"airdrop|competition|tournament|giveaway|prize pool|\brewards?\b|cashback|\bwin up to\b|trading challenge|fee rebate|"
     r"zero[- ](?:trading[- ])?fee|fee[- ]free|fee discount|\blaunch(?:pool|pad)\b|"
     r"\bjumpstart\b|\bpoolx\b|\bpre[- ]tge\b|\bearn\b.*\bbonus\b", re.I
 )
 CAMPAIGN = re.compile(r"活动|campaign|promotion|event", re.I)
 EXCLUDED = re.compile(
-    r"活动结果|竞赛结果|获奖名单|奖励(?:已|已完成|发放完毕)|"
+    r"活动结果|竞赛结果|获奖名单|得奖名单|得獎名單|奖励发放公告|獎勵發放公告|奖励(?:已|已完成|发放完毕)|"
     r"winners? announcement|rewards? (?:have been |successfully )?distributed|"
-    r"campaign results|competition results|系统维护|充提暂停|提现暂停|下架|"
+    r"campaign results|competition results|系统维护|充提暂停|提现暂停|下架|下线|下線|研究院|月报|周报|利率调整|费率时间周期调整|合约参数|暂停公告|"
     r"scheduled maintenance|delisting|暂停(?:充提|提现)", re.I
 )
 ARTICLE = re.compile(r"/en/support/announcement/detail/[0-9a-f]{32}$")
 ARCHIVE = re.compile(r"/public/archive/bn-[\w-]+$")
 
 
-def http(url, body=None):
+def http(url, body=None, read_only=False):
     args = ["curl", "--silent", "--show-error", "--compressed",
             "--connect-timeout", "10", "--max-time", "25"]
+    if body is None or read_only:
+        args += ["--fail", "--retry", "2", "--retry-max-time", "45"]
     if body is None:
-        args += ["--fail", "--retry", "2", "--retry-max-time", "45", "--", url]
+        args += ["--", url]
     else:
         # Keep the webhook out of process arguments. A POST timeout is ambiguous.
-        args += ["--config", "-", "-H", "Content-Type: application/json",
-                 "--write-out", "\n%{http_code}"]
+        args += ["--config", "-", "-H", "Content-Type: application/json"]
+        if not read_only:
+            args += ["--write-out", "\n%{http_code}"]
     config = None
     if body is not None:
         config = (f'url = "{url}"\n'
@@ -174,16 +181,88 @@ def owned_link(url, domains, accounts):
     return urlunsplit(("https", host, parsed.path.rstrip("/"), query, ""))
 
 
+def official_request(url, as_json=False, payload=None):
+    body = json.dumps(payload).encode() if payload is not None else None
+    result = http(url, body, read_only=True)
+    return json.loads(result) if as_json else result
+
+
+def fetch_sources(start, end, watermarks):
+    jobs = {"Equation News": lambda begin: list(fetch_news(begin, end))}
+    for name, fetcher in FETCHERS.items():
+        jobs[name] = lambda begin, fetcher=fetcher: fetcher(official_request, begin, end)
+    rows = []
+    successful = {}
+    with ThreadPoolExecutor(max_workers=7) as pool:
+        futures = {}
+        for name, job in jobs.items():
+            last = watermarks.get(name)
+            begin = start
+            if last is not None:
+                overlap = datetime.fromisoformat(last) - timedelta(hours=2)
+                begin = max(end - timedelta(days=2), min(start, overlap))
+            futures[name] = pool.submit(job, begin)
+        for name, future in futures.items():
+            try:
+                records = future.result()
+            except PartialCoverage as error:
+                print(str(error))
+                rows.extend(error.rows)
+                continue
+            except (RuntimeError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+                print(f"{name} 采集失败（{type(error).__name__}）")
+                continue
+            print(f"{name} 采集成功，窗口内 {len(records)} 条公告")
+            rows.extend(records)
+            successful[name] = end.isoformat()
+    if not successful and not rows:
+        raise RuntimeError("所有来源均未能完成采集")
+    return rows, successful
+
+
+def chinese_title(row):
+    text = (row.get("zh") or "").strip()
+    if text:
+        return text
+    for point in (((row.get("ai") or {}).get("summary") or {}).get("points") or []):
+        if point.get("zh") and PROMOTION.search(point["zh"]):
+            return point["zh"]
+    english = row.get("en") or ""
+    feedback = re.search(r"share your ideas.*?win up to ([\d,.]+\s*[A-Z]{2,8})", english, re.I)
+    if feedback:
+        return f"{row['exchange']} 征集产品建议，参与者最高可获 {feedback.group(1)} 奖励"
+    return ""
+
+
+def link_key(link):
+    parsed = urlsplit(link)
+    path = re.sub(r"^/[a-z]{2}(?:-[a-z]{2,4})?(?=/)", "", parsed.path, flags=re.I)
+    host = re.sub(r"^www\.", "", parsed.hostname or "")
+    if host == "gate.io":
+        host = "gate.com"
+    if host == "mexc.com":
+        match = re.fullmatch(r"/(?:announcements/(?:article/[^/]+-)?|support/articles/)(\d+)", path)
+        if match:
+            path = "/announcement/" + match[1]
+    if host == "announcements.bybit.com":
+        key = re.search(r"-(art[a-z0-9]+)$", path)
+        if key:
+            path = "/article/" + key[1]
+    return host + path + ("?" + parsed.query if parsed.query else "")
+
+
 def activity(row):
     source = row["source"].casefold() + " "
     url = row.get("source_url") or ""
-    zh = row.get("zh") or ""
+    zh = chinese_title(row)
     en = row.get("en") or ""
-    first = re.split(r"\n|。|！|？|!|\?\s", zh, maxsplit=1)[0]
+    first = re.split(r"\n|。|！|？|!|\?\s", zh, maxsplit=1)[0].strip()
     text = f"{first} {en.splitlines()[0] if en else ''}"
     summary_type = (((row.get("ai") or {}).get("summary") or {}).get("type"))
-    if (not re.search(r"[\u3400-\u9fff]", first) or EXCLUDED.search(text)
-            or not (PROMOTION.search(text) or (summary_type == "campaign" and CAMPAIGN.search(text)))):
+    category = (row.get("category") or "").casefold()
+    dedicated = category in ("latest_activities", "latest-events", "competitions and promotions")
+    if EXCLUDED.search(text) or not (PROMOTION.search(text)
+            or ((summary_type == "campaign" or dedicated) and CAMPAIGN.search(text))):
         return None
 
     encoded = urlsplit(url)
@@ -197,54 +276,68 @@ def activity(row):
     return None
 
 
-def collect(rows):
+def collect(rows, delivered=()):
     groups = defaultdict(list)
     catalog = None
-    missing = 0
-    seen_urls = set()
-    for row in rows:
+    unresolved = []
+    seen = set(delivered)
+    # Prefer the official announcement over an equivalent entry from a newswire.
+    for row in sorted(rows, key=lambda item: (bool(item.get("official")), item["time"]), reverse=True):
         candidate = activity(row)
         if candidate is None:
             continue
         name, title, link = candidate
-        if link is None:
+        if not link:
             if catalog is None:
                 catalog = load_binance_catalog()
             link = catalog.resolve(row.get("en") or "")
-            if not link:
-                missing += 1
-                continue
+        if not link or not title:
+            unresolved.append({"id": str(row["no"]), "exchange": name, "time": row["time"],
+                               "reason": "官方链接待核实" if not link else "中文摘要待补"})
+            continue
         zh_key = normalize(title)
         en_key = normalize((row.get("en") or "").split("\n")[0])
-        duplicate = any(
-            zh_key == old_zh or (en_key and en_key == old_en)
-            or (len(zh_key) >= 25 and SequenceMatcher(None, zh_key, old_zh).ratio() >= 0.96)
-            for _, _, old_zh, old_en in groups[name]
-        )
-        if link not in seen_urls and not duplicate:
-            seen_urls.add(link)
-            groups[name].append((title, link, zh_key, en_key))
-    return groups, missing
+        keys = {f"url:{link_key(link)}", f"title:{name}:{zh_key}"}
+        if row.get("official"):
+            keys.add(f"id:{row['no']}")
+        if en_key:
+            keys.add(f"title:{name}:{en_key}")
+        duplicate = any(len(zh_key) >= 25 and SequenceMatcher(None, zh_key, other["zh_key"]).ratio() >= 0.97
+                        for other in groups.get(name, ()))
+        if not seen.intersection(keys) and not duplicate:
+            seen.update(keys)
+            groups[name].append({"title": title, "link": link, "zh_key": zh_key, "keys": sorted(keys),
+                                 "id": str(row["no"]), "type": row.get("category"),
+                                 "published": row["time"], "starts": row.get("activity_start"),
+                                 "ends": row.get("activity_end"), "source": row["source"]})
+    return groups, unresolved
 
 
-def payload_for(start, end, groups, missing):
+def payload_for(start, end, groups, compact=False):
     def line(value):
         return [{"tag": "text", "text": value}]
 
-    content = [line(f"北京时间 {start:%m-%d %H:%M} 至 {end:%m-%d %H:%M}")]
-    if not any(groups.values()):
-        content.append(line("过去 24 小时未发现可核实官方原文的运营活动。"))
+    content = [line(f"统计时间：{start:%m月%d日%H:%M}—{end:%m月%d日%H:%M}（北京时间）")]
+    if any(datetime.fromisoformat(item["published"]) < start
+           for group in groups.values() for item in group):
+        content.append(line("含前一窗口补采的新增活动"))
     for name in EXCHANGES:
         if groups.get(name):
             content.append(line(name))
-        for title, link, _, _ in groups.get(name, ()):
-            content.append(line("• " + title.rstrip("。.!！") + "。 ") +
-                           [{"tag": "a", "text": "官方原文", "href": link}])
-    if missing:
-        content.append(line(f"另有 {missing} 条活动候选未能匹配官方原文。"))
+        for index, item in enumerate(groups.get(name, ()), 1):
+            title = item["title"].rstrip("。.!！")
+            if compact:
+                title = re.sub(r"\s*[（(]\s*20\d{2}-\d{2}-\d{2}\s*[）)]$", "", title)
+                title = re.sub(r"[ \t]+", " ", title)
+            content.append(line(f"{index}. {title}。 ") +
+                           [{"tag": "a", "text": "官方活动链接", "href": item["link"]}])
     return {"msg_type": "post", "content": {"post": {"zh_cn": {
         "title": f"{TITLE}｜{end:%Y-%m-%d}", "content": content
     }}}}
+
+
+class Oversize(RuntimeError):
+    pass
 
 
 def encode_payload(payload, secret):
@@ -255,7 +348,7 @@ def encode_payload(payload, secret):
                        sign=base64.b64encode(hmac.digest(key, b"", hashlib.sha256)).decode())
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
     if len(data) > 20_000:
-        raise RuntimeError(f"日报超过 Lark 单条消息限制（{len(data)} 字节）")
+        raise Oversize(f"日报超过 Lark 单条消息限制（{len(data)} 字节）")
     return data
 
 
@@ -266,31 +359,31 @@ def webhook_url():
     return url
 
 
-def claim_day(tag):
-    # Atomic GitHub ref creation prevents a rerun from sending a second copy.
-    endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/git"
-    ref = f"tags/{tag}"
-    result = subprocess.run(
-        ["gh", "api", f"{endpoint}/refs", "-f", f"ref=refs/{ref}",
-         "-f", f"sha={os.environ['GITHUB_SHA']}"], capture_output=True,
-    )
-    if result.returncode == 0:
-        return True
-    exists = subprocess.run(["gh", "api", f"{endpoint}/ref/{ref}"], capture_output=True)
-    if exists.returncode == 0:
-        return False
-    raise RuntimeError("GitHub 无法登记日报日期，请检查 Actions 的仓库写权限")
+class Rejected(RuntimeError):
+    """The server unambiguously declined the delivery."""
 
 
-def send(url, data):
-    raw, status = http(url, data).rsplit(b"\n", 1)
-    try:
-        reply = json.loads(raw)
-        code = int(reply.get("code", reply.get("StatusCode", -1)))
-    except (ValueError, TypeError, AttributeError):
-        raise RuntimeError("Lark 返回无法识别的回执，请检查群组") from None
-    if status != b"200" or code != 0:
-        raise RuntimeError(f"Lark 发送失败（HTTP {int(status)}，业务码 {code}）")
+def send(url, payload, secret):
+    for attempt in range(3):
+        data = encode_payload(payload, secret)
+        raw, status = http(url, data).rsplit(b"\n", 1)
+        if status == b"429":
+            code = 11232
+        else:
+            try:
+                reply = json.loads(raw)
+                code = int(reply.get("code", reply.get("StatusCode", -1)))
+            except (ValueError, TypeError, AttributeError):
+                raise RuntimeError("Lark 回执无法确认，保留待核实投递记录") from None
+        if status == b"200" and code == 0:
+            return
+        if code == 11232 and attempt < 2:
+            print("Lark 明确拒绝请求，等待后重试")
+            time.sleep(2 ** (attempt + 1))
+            continue
+        if status.startswith(b"5") or code <= 0:
+            raise RuntimeError("Lark 投递状态不明，保留待核实投递记录")
+        raise Rejected(f"Lark 发送被拒绝（HTTP {int(status)}，业务码 {code}）")
 
 
 def run_time():
@@ -306,22 +399,63 @@ def run_time():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--send", action="store_true", help="在 GitHub Actions 中投递日报")
+    parser.add_argument("--dry-run", action="store_true", help="仅预览日报")
     args = parser.parse_args()
+    if args.send and args.dry_run:
+        parser.error("--send 和 --dry-run 不能同时指定")
     url = webhook_url() if args.send else None
+    secret = os.environ.get("LARK_SIGNING_SECRET", "") if url else ""
     start, end = window(run_time())
-    rows = list(fetch_news(start, end))
-    groups, missing = collect(rows)
-    payload = payload_for(start, end, groups, missing)
-    data = encode_payload(payload, os.environ.get("LARK_SIGNING_SECRET", "") if url else "")
+    state = DeliveryState()
+    day = end.date().isoformat()
+    days = state.data["days"]
+    if url and (day in days or state.legacy_sent(day)):
+        if days.get(day, {}).get("status") == "pending":
+            raise RuntimeError("当天 Lark 投递状态待核实，停止重复发送")
+        print("已经处理该日期的日报")
+        return
+
+    rows, successful = fetch_sources(start, end, state.data["watermarks"])
+    groups, unresolved = collect(rows, state.reserved_keys())
+    for item in unresolved:
+        print(f"{item['exchange']} {item['id']} {item['reason']}")
     count = sum(map(len, groups.values()))
-    print(f"方程式新闻 {len(rows)} 条，保留活动 {count} 条，未匹配官方链接 {missing} 条")
-    if url is None:
-        print(data.decode())
-    elif claim_day(f"lark-digest-{end:%Y-%m-%d}"):
-        send(url, data)
+    late = sum(datetime.fromisoformat(item["published"]) < start
+               for group in groups.values() for item in group)
+    print(f"保留活动 {count} 条，待验证 {len(unresolved)} 条，补采 {late} 条")
+
+    if count:
+        payload = payload_for(start, end, groups)
+        try:
+            data = encode_payload(payload, secret)
+        except Oversize:
+            payload = payload_for(start, end, groups, compact=True)
+            data = encode_payload(payload, secret)
+        if url is None:
+            print(data.decode())
+            return
+        keys = sorted({key for group in groups.values() for item in group for key in item["keys"]})
+        days[day] = {"status": "pending", "keys": keys}
+        state.save()
+        try:
+            send(url, payload, secret)
+        except Rejected:
+            del days[day]
+            state.save()
+            raise
+        days[day]["status"] = "delivered"
         print("Lark 已确认接收日报（code=0）")
     else:
-        print("已登记该日的日报发送，跳过重复投递")
+        print("无可推送的新增运营活动，跳过 Lark")
+        if url is None:
+            return
+
+    state.data["watermarks"].update(successful)
+    state.data["unresolved"] = [x for x in state.data["unresolved"] + unresolved
+                                if datetime.fromisoformat(x["time"]) >= end - timedelta(days=7)][-250:]
+    cutoff = (end - timedelta(days=90)).date().isoformat()
+    state.data["days"] = {key: val for key, val in days.items() if key >= cutoff}
+    state.save()
 
 
 if __name__ == "__main__":

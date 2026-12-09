@@ -26,9 +26,13 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: 回归测试
+        run: python3 -m unittest discover -s tests
       - name: 预览日报
         if: github.event_name == 'workflow_dispatch' && !inputs.send
-        run: python3 digest.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 digest.py --dry-run
       - name: 生成并发送日报
         if: github.event_name == 'schedule' || inputs.send
         env:
