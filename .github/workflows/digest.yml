@@ -39,6 +39,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           LARK_WEBHOOK_URLS: ${{ secrets.LARK_WEBHOOK_URLS }}
           LARK_SIGNING_SECRETS: ${{ secrets.LARK_SIGNING_SECRETS }}
-          LARK_WEBHOOK_URL: ${{ secrets.LARK_WEBHOOK_URL }}
-          LARK_SIGNING_SECRET: ${{ secrets.LARK_SIGNING_SECRET }}
         run: python3 digest.py --send

@@ -131,7 +131,7 @@ class DigestTests(unittest.TestCase):
         state.data = {"days": {}, "watermarks": {}, "unresolved": []}
         state.legacy_sent.return_value = False
         state.reserved_keys.return_value = set()
-        with patch("sys.argv", ["digest.py", "--send"]), patch.dict(os.environ, {"LARK_WEBHOOK_URL": HOOK_A}, clear=True), \
+        with patch("sys.argv", ["digest.py", "--send"]), patch.dict(os.environ, {"LARK_WEBHOOK_URLS": HOOK_A}, clear=True), \
                 patch("digest.DeliveryState", return_value=state), patch("digest.fetch_sources", return_value=([], {})), \
                 patch("digest.send") as send, patch("sys.stdout", new_callable=StringIO):
             digest.main()
@@ -141,12 +141,17 @@ class DigestTests(unittest.TestCase):
 
 
 class MultiGroupDeliveryTests(unittest.TestCase):
-    def test_legacy_single_group_configuration(self):
+    def test_legacy_single_group_is_ignored(self):
         with patch.dict(os.environ, {"LARK_WEBHOOK_URL": HOOK_A, "LARK_SIGNING_SECRET": "legacy"}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "LARK_WEBHOOK_URLS"):
+                digest.webhook_targets()
+
+    def test_new_single_group_configuration(self):
+        with patch.dict(os.environ, {"LARK_WEBHOOK_URLS": HOOK_B, "LARK_SIGNING_SECRETS": '["new"]',
+                                     "LARK_WEBHOOK_URL": HOOK_A}, clear=True):
             target, = digest.webhook_targets().values()
-        self.assertEqual((target.url, target.secret), (HOOK_A, "legacy"))
-        self.assertNotIn(HOOK_A, repr(target))
-        self.assertNotIn("legacy", repr(target))
+        self.assertEqual((target.url, target.secret), (HOOK_B, "new"))
+        self.assertNotIn(HOOK_B, repr(target))
 
     def test_multigroup_signatures_are_aligned_and_skip_legacy(self):
         with patch.dict(os.environ, {"LARK_WEBHOOK_URLS": f"{HOOK_A}\n{HOOK_B}",

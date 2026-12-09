@@ -409,15 +409,13 @@ def secret_array(value, variable):
 
 def webhook_targets():
     configured = os.environ.get("LARK_WEBHOOK_URLS", "").strip()
-    if configured:
-        urls = (secret_array(configured, "LARK_WEBHOOK_URLS")
-                if configured.startswith("[") else configured.split())
-        signing = os.environ.get("LARK_SIGNING_SECRETS", "").strip()
-        secrets = (secret_array(signing, "LARK_SIGNING_SECRETS")
-                   if signing else [""] * len(urls))
-    else:
-        urls = [os.environ.get("LARK_WEBHOOK_URL", "")]
-        secrets = [os.environ.get("LARK_SIGNING_SECRET", "")]
+    if not configured:
+        raise RuntimeError("请在 GitHub Actions Secrets 中配置 LARK_WEBHOOK_URLS")
+    urls = (secret_array(configured, "LARK_WEBHOOK_URLS")
+            if configured.startswith("[") else configured.split())
+    signing = os.environ.get("LARK_SIGNING_SECRETS", "").strip()
+    secrets = (secret_array(signing, "LARK_SIGNING_SECRETS")
+               if signing else [""] * len(urls))
 
     if not urls or len(urls) != len(secrets):
         raise RuntimeError("请配置至少一个 Webhook，且签名数组长度须与地址一致")
