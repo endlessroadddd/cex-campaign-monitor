@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from io import StringIO
 import json
+import os
 import unittest
 from unittest.mock import Mock, patch
 
@@ -12,6 +13,8 @@ from official_sources import bingx_notice_page, fetch_gate, fetch_kucoin, fetch_
 START = datetime.fromisoformat("2026-12-08T01:00:00+00:00")
 END = datetime.fromisoformat("2026-12-09T01:00:00+00:00")
 IN_WINDOW = "2026-12-08T11:32:51Z"
+HOOK_A = "https://open.larksuite.com/open-apis/bot/v2/hook/example-a"
+HOOK_B = "https://open.larksuite.com/open-apis/bot/v2/hook/example-b"
 
 
 class DigestTests(unittest.TestCase):
@@ -128,12 +131,94 @@ class DigestTests(unittest.TestCase):
         state.data = {"days": {}, "watermarks": {}, "unresolved": []}
         state.legacy_sent.return_value = False
         state.reserved_keys.return_value = set()
-        with patch("sys.argv", ["digest.py", "--send"]), patch("digest.webhook_url", return_value="secret"), \
+        with patch("sys.argv", ["digest.py", "--send"]), patch.dict(os.environ, {"LARK_WEBHOOK_URL": HOOK_A}, clear=True), \
                 patch("digest.DeliveryState", return_value=state), patch("digest.fetch_sources", return_value=([], {})), \
                 patch("digest.send") as send, patch("sys.stdout", new_callable=StringIO):
             digest.main()
         send.assert_not_called()
         state.save.assert_called_once()
+        self.assertEqual(next(iter(state.data["days"].values())), {"status": "empty"})
+
+
+class MultiGroupDeliveryTests(unittest.TestCase):
+    def test_legacy_single_group_configuration(self):
+        with patch.dict(os.environ, {"LARK_WEBHOOK_URL": HOOK_A, "LARK_SIGNING_SECRET": "legacy"}, clear=True):
+            target, = digest.webhook_targets().values()
+        self.assertEqual((target.url, target.secret), (HOOK_A, "legacy"))
+        self.assertNotIn(HOOK_A, repr(target))
+        self.assertNotIn("legacy", repr(target))
+
+    def test_multigroup_signatures_are_aligned_and_skip_legacy(self):
+        with patch.dict(os.environ, {"LARK_WEBHOOK_URLS": f"{HOOK_A}\n{HOOK_B}",
+                                     "LARK_SIGNING_SECRETS": '["one", null]',
+                                     "LARK_WEBHOOK_URL": "unused"}, clear=True):
+            first, second = digest.webhook_targets().values()
+        self.assertEqual((first.url, first.secret), (HOOK_A, "one"))
+        self.assertEqual((second.url, second.secret), (HOOK_B, ""))
+        self.assertNotEqual(first.id, second.id)
+
+    def test_invalid_configs_never_print_secret(self):
+        for settings in (
+            {"LARK_WEBHOOK_URLS": json.dumps([HOOK_A, HOOK_A])},
+            {"LARK_WEBHOOK_URLS": json.dumps([HOOK_A, HOOK_B]), "LARK_SIGNING_SECRETS": '["one"]'},
+            {"LARK_WEBHOOK_URLS": json.dumps([HOOK_A, 1])},
+            {"LARK_WEBHOOK_URLS": json.dumps([HOOK_A]), "LARK_SIGNING_SECRETS": '{"bad":"secret"}'},
+        ):
+            with self.subTest(settings=settings), patch.dict(os.environ, settings, clear=True):
+                with self.assertRaises(RuntimeError) as raised:
+                    digest.webhook_targets()
+                self.assertNotIn(HOOK_A, str(raised.exception))
+
+    def test_resume_reuses_card_and_retries_only_failed_group(self):
+        state = Mock()
+        state.data = {"days": {}, "watermarks": {}, "unresolved": []}
+        state.legacy_sent.return_value = False
+        state.reserved_keys.return_value = set()
+        news = row("Gate", 2, "交易赛奖励", "https://www.gate.com/announcements/article/2", IN_WINDOW)
+        settings = {"LARK_WEBHOOK_URLS": json.dumps([HOOK_A, HOOK_B]), "LARK_SIGNING_SECRETS": '["one", "two"]'}
+        with patch.dict(os.environ, settings, clear=True), patch("sys.argv", ["digest.py", "--send"]), \
+                patch("digest.DeliveryState", return_value=state), patch("digest.run_time", return_value=END), \
+                patch("digest.fetch_sources", return_value=([news], {"Gate": END.isoformat()})) as fetch, \
+                patch("digest.payload_for", wraps=digest.payload_for) as build, \
+                patch("digest.send", side_effect=[digest.Rejected("拒绝"), None, None]) as send, \
+                patch("sys.stdout", new_callable=StringIO):
+            with self.assertRaisesRegex(RuntimeError, "投递进度已保存"):
+                digest.main()
+            receipt = state.data["days"]["2026-12-09"]
+            self.assertEqual([x["status"] for x in receipt["targets"].values()], ["failed", "delivered"])
+            # Reordering the Secrets does not change which group was already sent.
+            with patch.dict(os.environ, {"LARK_WEBHOOK_URLS": json.dumps([HOOK_B, HOOK_A]),
+                                         "LARK_SIGNING_SECRETS": '["two", "one"]'}):
+                digest.main()
+            digest.main()
+        self.assertEqual([call.args[0] for call in send.call_args_list], [HOOK_A, HOOK_B, HOOK_A])
+        self.assertEqual([call.args[2] for call in send.call_args_list], ["one", "two", "one"])
+        self.assertEqual(send.call_args_list[0].args[1], send.call_args_list[-1].args[1])
+        self.assertEqual(receipt["status"], "delivered")
+        self.assertNotIn("payload", receipt)
+        self.assertNotIn(HOOK_A, json.dumps(state.data))
+        fetch.assert_called_once()
+        build.assert_called_once()
+
+    def test_ambiguous_group_does_not_block_other_group_or_retry(self):
+        with patch.dict(os.environ, {"LARK_WEBHOOK_URLS": json.dumps([HOOK_A, HOOK_B])}, clear=True):
+            targets = digest.webhook_targets()
+        receipt = {"status": "pending", "payload": {"msg_type": "interactive"},
+                   "targets": {key: {"position": index, "status": "queued", "attempts": 0}
+                               for index, key in enumerate(targets, 1)}}
+        state = Mock()
+        with patch("digest.send", side_effect=[RuntimeError("response unknown"), None]) as send:
+            for _ in range(2):
+                with self.assertRaises(RuntimeError):
+                    digest.deliver_digest(state, receipt, targets)
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual([x["status"] for x in receipt["targets"].values()], ["uncertain", "delivered"])
+
+    @patch("digest.time.sleep")
+    @patch("digest.http", side_effect=[digest.TransportError("open.larksuite.com", 7), b'{"code":0}\n200'])
+    def test_retries_before_connection(self, post, _sleep):
+        digest.send(HOOK_A, {"msg_type": "post"}, "")
+        self.assertEqual(post.call_count, 2)
 
 
 if __name__ == "__main__":

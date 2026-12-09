@@ -1,8 +1,9 @@
-"""Fetch Equation News and publish one Lark digest per Beijing date."""
+"""Build one daily exchange digest and send it to each configured Lark group."""
 import argparse
 import base64
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from html import escape
@@ -17,7 +18,7 @@ import time
 import unicodedata
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
-from delivery_state import DeliveryState
+from delivery_state import DeliveryState, github
 from official_sources import FETCHERS, PartialCoverage
 
 BEIJING = timezone(timedelta(hours=8))
@@ -53,6 +54,12 @@ ARTICLE = re.compile(r"/en/support/announcement/detail/[0-9a-f]{32}$")
 ARCHIVE = re.compile(r"/public/archive/bn-[\w-]+$")
 
 
+class TransportError(RuntimeError):
+    def __init__(self, service, code):
+        super().__init__(f"{service} 请求失败（curl {code}）")
+        self.code = code
+
+
 def http(url, body=None, read_only=False):
     args = ["curl", "--silent", "--show-error", "--compressed",
             "--connect-timeout", "10", "--max-time", "25"]
@@ -75,7 +82,7 @@ def http(url, body=None, read_only=False):
     )
     if result.returncode:
         service = urlsplit(url).hostname
-        raise RuntimeError(f"{service} 请求失败（curl {result.returncode}）")
+        raise TransportError(service, result.returncode)
     return result.stdout
 
 
@@ -383,11 +390,52 @@ def encode_payload(payload, secret):
     return data
 
 
-def webhook_url():
-    url = os.environ.get("LARK_WEBHOOK_URL", "").strip()
-    if not re.fullmatch(r"https://open\.larksuite\.com/open-apis/bot/v2/hook/[\w-]+", url, re.ASCII):
-        raise RuntimeError("请配置国际版 Lark 的 LARK_WEBHOOK_URL")
-    return url
+@dataclass(frozen=True)
+class Target:
+    id: str
+    url: str = field(repr=False)
+    secret: str = field(repr=False)
+
+
+def secret_array(value, variable):
+    try:
+        items = json.loads(value)
+    except ValueError:
+        raise RuntimeError(f"{variable} 必须是 JSON 数组") from None
+    if not isinstance(items, list):
+        raise RuntimeError(f"{variable} 必须是 JSON 数组")
+    return items
+
+
+def webhook_targets():
+    configured = os.environ.get("LARK_WEBHOOK_URLS", "").strip()
+    if configured:
+        urls = (secret_array(configured, "LARK_WEBHOOK_URLS")
+                if configured.startswith("[") else configured.split())
+        signing = os.environ.get("LARK_SIGNING_SECRETS", "").strip()
+        secrets = (secret_array(signing, "LARK_SIGNING_SECRETS")
+                   if signing else [""] * len(urls))
+    else:
+        urls = [os.environ.get("LARK_WEBHOOK_URL", "")]
+        secrets = [os.environ.get("LARK_SIGNING_SECRET", "")]
+
+    if not urls or len(urls) != len(secrets):
+        raise RuntimeError("请配置至少一个 Webhook，且签名数组长度须与地址一致")
+    targets = {}
+    for index, (url, secret) in enumerate(zip(urls, secrets), 1):
+        if not isinstance(url, str) or not re.fullmatch(
+            r"https://open\.larksuite\.com/open-apis/bot/v2/hook/[\w-]+",
+            url.strip(), re.ASCII
+        ):
+            raise RuntimeError(f"请检查第 {index} 个国际版 Lark Webhook 地址")
+        if secret is not None and not isinstance(secret, str):
+            raise RuntimeError(f"第 {index} 个 Lark 签名密钥须为字符串或 null")
+        url = url.strip()
+        target_id = hashlib.sha256(url.encode()).hexdigest()
+        if target_id in targets:
+            raise RuntimeError(f"第 {index} 个 Lark Webhook 地址重复")
+        targets[target_id] = Target(target_id, url, secret or "")
+    return targets
 
 
 class Rejected(RuntimeError):
@@ -397,7 +445,20 @@ class Rejected(RuntimeError):
 def send(url, payload, secret):
     for attempt in range(3):
         data = encode_payload(payload, secret)
-        raw, status = http(url, data).rsplit(b"\n", 1)
+        try:
+            raw, status = http(url, data).rsplit(b"\n", 1)
+        except TransportError as error:
+            if error.code not in (5, 6, 7):
+                raise
+            if attempt == 2:
+                raise Rejected(str(error)) from None
+            print("Lark 尚未建立连接，等待后重试")
+            time.sleep(2 ** (attempt + 1))
+            continue
+        except ValueError:
+            raise RuntimeError("Lark 回执无法确认，保留待核实投递记录") from None
+        if not re.fullmatch(rb"\d{3}", status):
+            raise RuntimeError("Lark 回执无法确认，保留待核实投递记录")
         if status == b"429":
             code = 11232
         else:
@@ -408,7 +469,7 @@ def send(url, payload, secret):
                 raise RuntimeError("Lark 回执无法确认，保留待核实投递记录") from None
         if status == b"200" and code == 0:
             return
-        if code == 11232 and attempt < 2:
+        if status in (b"200", b"429") and code == 11232 and attempt < 2:
             print("Lark 明确拒绝请求，等待后重试")
             time.sleep(2 ** (attempt + 1))
             continue
@@ -417,14 +478,51 @@ def send(url, payload, secret):
         raise Rejected(f"Lark 发送被拒绝（HTTP {int(status)}，业务码 {code}）")
 
 
+def deliver_digest(state, receipt, targets):
+    statuses = receipt["targets"]
+    for target_id, record in statuses.items():
+        label = f"群组 {record['position']}（{target_id[:10]}）"
+        if record["status"] == "delivered":
+            continue
+        if record["status"] in ("pending", "uncertain"):
+            print(f"{label} 上次投递待核实，已跳过")
+            continue
+        if target_id not in targets:
+            print(f"{label} 已从配置中移除，已跳过")
+            continue
+
+        record.update(status="pending", attempts=record["attempts"] + 1,
+                      updated_at=datetime.now(timezone.utc).isoformat())
+        state.save()
+        target = targets[target_id]
+        try:
+            send(target.url, receipt["payload"], target.secret)
+        except Rejected as error:
+            record.update(status="failed", error=str(error))
+        except RuntimeError:
+            record.update(status="uncertain", error="Lark 未返回可确认的送达回执")
+        else:
+            record["status"] = "delivered"
+            record.pop("error", None)
+        record["updated_at"] = datetime.now(timezone.utc).isoformat()
+        state.save()
+        print(f"{label} 投递状态 {record['status']}")
+
+    delivered = sum(record["status"] == "delivered" for record in statuses.values())
+    print(f"Lark 投递结果：{delivered}/{len(statuses)} 群组成功")
+    if delivered != len(statuses):
+        raise RuntimeError("部分 Lark 群组未确认收件，投递进度已保存")
+    receipt["status"] = "delivered"
+    receipt.pop("payload", None)
+    state.save()
+
+
 def run_time():
-    if os.environ.get("GITHUB_EVENT_NAME") != "schedule":
+    run_id = os.environ.get("GITHUB_RUN_ID")
+    if not run_id:
         return datetime.now(timezone.utc)
-    path = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-    result = subprocess.run(["gh", "api", path, "--jq", ".created_at"], capture_output=True)
-    if result.returncode:
-        raise RuntimeError("无法读取 GitHub 定时任务的创建时间")
-    return datetime.fromisoformat(result.stdout.decode().strip())
+    run = github(f"actions/runs/{run_id}")
+    return datetime.fromisoformat(run["created_at"])
 
 
 def main():
@@ -434,21 +532,29 @@ def main():
     args = parser.parse_args()
     if args.send and args.dry_run:
         parser.error("--send 和 --dry-run 不能同时指定")
-    url = webhook_url() if args.send else None
-    secret = os.environ.get("LARK_SIGNING_SECRET", "") if url else ""
+    targets = webhook_targets() if args.send else {}
     start, end = window(run_time())
     state = DeliveryState()
     day = end.date().isoformat()
     days = state.data["days"]
-    if url and (day in days or state.legacy_sent(day)):
-        if days.get(day, {}).get("status") == "pending":
-            raise RuntimeError("当天 Lark 投递状态待核实，停止重复发送")
-        print("已经处理该日期的日报")
-        return
+    if args.send:
+        receipt = days.get(day)
+        if receipt:
+            if receipt["status"] in ("delivered", "empty"):
+                print("已经处理该日期的日报")
+            elif "targets" in receipt:
+                print("使用已生成的日报，继续处理未完成的群组")
+                deliver_digest(state, receipt, targets)
+            else:
+                raise RuntimeError("当天旧版 Lark 投递状态待核实，停止重复发送")
+            return
+        if state.legacy_sent(day):
+            print("已经处理该日期的日报")
+            return
 
-    watermarks = state.data["watermarks"] if url else {}
+    watermarks = state.data["watermarks"] if args.send else {}
     rows, successful = fetch_sources(start, end, watermarks)
-    groups, unresolved = collect(rows, state.reserved_keys() if url else ())
+    groups, unresolved = collect(rows, state.reserved_keys() if args.send else ())
     for item in unresolved:
         print(f"{item['exchange']} {item['id']} {item['reason']}")
     count = sum(map(len, groups.values()))
@@ -457,30 +563,27 @@ def main():
     print(f"保留活动 {count} 条，待验证 {len(unresolved)} 条，补采 {late} 条")
 
     if count:
-        payload = payload_for(start, end, groups, checked=successful)
+        checked = successful.keys() - {item["exchange"] for item in unresolved}
+        payload = payload_for(start, end, groups, checked=checked)
+        # Reserve room for the signature fields without storing any group's secret.
+        signature_overhead = "size-check" if args.send else ""
         try:
-            data = encode_payload(payload, secret)
+            encode_payload(payload, signature_overhead)
         except Oversize:
-            payload = payload_for(start, end, groups, compact=True, checked=successful)
-            data = encode_payload(payload, secret)
-        if url is None:
-            print(data.decode())
+            payload = payload_for(start, end, groups, compact=True, checked=checked)
+            encode_payload(payload, signature_overhead)
+        if not args.send:
+            print(encode_payload(payload, "").decode())
             return
         keys = sorted({key for group in groups.values() for item in group for key in item["keys"]})
-        days[day] = {"status": "pending", "keys": keys}
-        state.save()
-        try:
-            send(url, payload, secret)
-        except Rejected:
-            del days[day]
-            state.save()
-            raise
-        days[day]["status"] = "delivered"
-        print("Lark 已确认接收日报（code=0）")
+        days[day] = {"status": "pending", "keys": keys, "payload": payload,
+                     "targets": {key: {"status": "queued", "attempts": 0, "position": position}
+                                 for position, key in enumerate(targets, 1)}}
     else:
         print("无可推送的新增运营活动，跳过 Lark")
-        if url is None:
+        if not args.send:
             return
+        days[day] = {"status": "empty"}
 
     state.data["watermarks"].update(successful)
     state.data["unresolved"] = [x for x in state.data["unresolved"] + unresolved
@@ -488,6 +591,8 @@ def main():
     cutoff = (end - timedelta(days=90)).date().isoformat()
     state.data["days"] = {key: val for key, val in days.items() if key >= cutoff}
     state.save()
+    if count:
+        deliver_digest(state, days[day], targets)
 
 
 if __name__ == "__main__":
