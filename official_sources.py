@@ -260,6 +260,77 @@ def fetch_bitget(get, start, end):
                               [x for x in rows if start <= stamp(x["time"]) < end])
 
 
+def fetch_kucoin(get, start, end):
+    host = "https://www.kucoin.com"
+    def page(n):
+        query = urlencode(dict(category="activities", lang="zh_HK", page=n, pageSize=20))
+        data = get(f"{host}/_api/cms/articles?{query}", as_json=True)
+        if not data.get("success"):
+            raise ValueError("KuCoin 活动栏目返回错误")
+        rows = [row("KuCoin", x["id"], x["title"], host + "/announcement" + x["path"],
+                    x["publish_ts"], "activities", desc=x.get("summary"),
+                    pinned=bool(x.get("stick"))) for x in data["items"]]
+        return Page(rows, n < int(data["totalPage"]))
+    try:
+        return paginate(page, start, end)
+    except (RuntimeError, ValueError, KeyError, TypeError):
+        print("KuCoin 中文活动目录不可用，改查公开公告 API")
+
+    def public(n):
+        query = urlencode(dict(annType="activities", lang="en_US", page=n, pageSize=20,
+                               startTime=int(start.timestamp() * 1000),
+                               endTime=int(end.timestamp() * 1000)))
+        result = get("https://api.kucoin.com/api/v3/announcements?" + query, as_json=True)
+        if result["code"] != "200000":
+            raise ValueError("KuCoin 公告 API 返回错误")
+        data = result["data"]
+        rows = [row("KuCoin", x["annId"], x["annTitle"], x["annUrl"],
+                    x["cTime"], "activities", desc=x.get("annDesc")) for x in data["items"]]
+        return Page(rows, n * 20 < int(data["totalNum"]))
+    return paginate(public, start, end)
+
+
+def bingx_notice_page(html):
+    data = script_object(html, r'<script[^>]+id="__NUXT_DATA__"[^>]*>\s*')
+    payload = next(item for item in data if isinstance(item, dict)
+                   and {"sections", "articles", "total"} <= item.keys())
+    articles = data[payload["articles"]]
+    if articles and articles[0] in ("Reactive", "ShallowReactive"):
+        articles = data[articles[1]]
+    if not isinstance(articles, list):
+        raise ValueError("BingX 公告列表结构异常")
+    records = []
+    for index in articles:
+        item = data[index]
+        if not isinstance(item, list) or item[0] != "null" or (len(item) - 1) % 2:
+            raise ValueError("BingX 公告字段结构异常")
+        records.append({key: data[value] for key, value in zip(item[1::2], item[2::2])})
+    return records, int(data[payload["total"]])
+
+
+def fetch_bingx(get, start, end):
+    host = "https://bingx.com"
+    base = host + "/zh-tc/support/notice-center"
+    results = []
+    incomplete = False
+    for section, category in (("/11257060320143", "latest-events"), ("", "announcement")):
+        try:
+            items, total = bingx_notice_page(get(base + section).decode())
+            results.extend(
+                row("BingX", x["articleId"], x["title"],
+                    f"{host}/zh-tc/support/articles/{x['articleId']}", x["createTime"], category)
+                for x in items if start <= stamp(x["createTime"]) < end
+            )
+            ordinary_times = [stamp(x["createTime"]) for x in items if not x.get("promoted")]
+            if total > len(items) and (not ordinary_times or min(ordinary_times) >= start):
+                incomplete = True
+        except (RuntimeError, ValueError, KeyError, TypeError, IndexError, StopIteration):
+            incomplete = True
+    if incomplete:
+        raise PartialCoverage("BingX 部分官方公告栏目不可用或未覆盖窗口；保留已取得数据", results)
+    return results
+
+
 def paginate(fetch_page, start, end):
     records = []
     seen = set()
@@ -283,4 +354,5 @@ def paginate(fetch_page, start, end):
 FETCHERS = {
     "Binance": fetch_binance, "OKX": fetch_okx, "Bybit": fetch_bybit,
     "Gate": fetch_gate, "MEXC": fetch_mexc, "Bitget": fetch_bitget,
+    "KuCoin": fetch_kucoin, "BingX": fetch_bingx,
 }

@@ -5,6 +5,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
+from html import escape
 from html.parser import HTMLParser
 import hashlib
 import hmac
@@ -30,11 +31,13 @@ EXCHANGES = {
     "Gate": (("gate ", "gate.io "), ("gate.com", "gate.io"), ("gate", "gate_io")),
     "MEXC": (("mexc ",), ("mexc.com",), ("mexcofficial",)),
     "Bitget": (("bitget ",), ("bitget.com",), ("bitgetglobal",)),
+    "KuCoin": (("kucoin ",), ("kucoin.com",), ("kucoincom",)),
+    "BingX": (("bingx ",), ("bingx.com",), ("bingxofficial",)),
 }
 PROMOTION = re.compile(
     r"空投|交易赛|竞赛|大赛|锦标赛|交易挑战|交易競賽|競賽|大賽|挑戰賽|瓜分|奖池|獎池|奖励|獎勵|返现|返現|返佣|返傭|激励计划|限时加息|限時加息|抽奖|抽獎|"
     r"手续费(?:优惠|折扣|减免)|免(?:交易)?手续费|零(?:交易)?手续费|限时优惠|"
-    r"签到|邀请计划|福利|认购|双币投资限时|專屬獎|新客獎|新人獎|限時優惠|手續費折扣|佣金返還|"
+    r"签到|邀请计划|福利|认购|双币投资限时|專屬獎|新客獎|新人獎|限時優惠|手續費折扣|零手續費|免手續費|紅包|佣金返還|"
     r"airdrop|competition|tournament|giveaway|prize pool|\brewards?\b|cashback|\bwin up to\b|trading challenge|fee rebate|"
     r"zero[- ](?:trading[- ])?fee|fee[- ]free|fee discount|\blaunch(?:pool|pad)\b|"
     r"\bjumpstart\b|\bpoolx\b|\bpre[- ]tge\b|\bearn\b.*\bbonus\b", re.I
@@ -268,7 +271,7 @@ def activity(row):
     text = f"{first} {original} {en.splitlines()[0] if en else ''}"
     summary_type = (((row.get("ai") or {}).get("summary") or {}).get("type"))
     category = (row.get("category") or "").casefold()
-    dedicated = category in ("latest_activities", "latest-events", "competitions and promotions")
+    dedicated = category in ("latest_activities", "latest-events", "competitions and promotions", "activities")
     if EXCLUDED.search(text) or not (PROMOTION.search(text)
             or ((summary_type == "campaign" or dedicated) and CAMPAIGN.search(text))):
         return None
@@ -321,27 +324,47 @@ def collect(rows, delivered=()):
     return groups, unresolved
 
 
-def payload_for(start, end, groups, compact=False):
-    def line(value):
-        return [{"tag": "text", "text": value}]
+def card_text(text):
+    safe = escape(text, quote=False)
+    return re.sub(r"([\\*`_~\[\]{}])", r"\\\1", safe)
 
-    content = [line(f"统计时间：{start:%m月%d日%H:%M}—{end:%m月%d日%H:%M}（北京时间）")]
+
+def payload_for(start, end, groups, compact=False, checked=()):
+    total = sum(map(len, groups.values()))
+    active = sum(bool(group) for group in groups.values())
+    elements = [
+        {"tag": "div", "text": {"tag": "lark_md", "content":
+            f"**{total} 条活动 · {active} 家交易所**\n"
+            f"{start:%m/%d %H:%M} — {end:%m/%d %H:%M}（北京时间）"}}
+    ]
     if any(datetime.fromisoformat(item["published"]) < start
            for group in groups.values() for item in group):
-        content.append(line("含前一窗口补采的新增活动"))
+        elements.append({"tag": "note", "elements": [
+            {"tag": "plain_text", "content": "含前一窗口补采的新增活动"}]})
     for name in EXCHANGES:
-        if groups.get(name):
-            content.append(line(name))
-        for index, item in enumerate(groups.get(name, ()), 1):
+        activities = groups.get(name, ())
+        if not activities:
+            continue
+        lines = [f"**{name} · {len(activities)} 条**"]
+        for index, item in enumerate(activities, 1):
             title = item["title"].rstrip("。.!！")
             if compact:
                 title = re.sub(r"\s*[（(]\s*20\d{2}-\d{2}-\d{2}\s*[）)]$", "", title)
                 title = re.sub(r"[ \t]+", " ", title)
-            content.append(line(f"{index}. {title}。 ") +
-                           [{"tag": "a", "text": "官方活动链接", "href": item["link"]}])
-    return {"msg_type": "post", "content": {"post": {"zh_cn": {
-        "title": f"{TITLE}｜{end:%Y-%m-%d}", "content": content
-    }}}}
+            link = item["link"].replace("(", "%28").replace(")", "%29")
+            lines.append(f"{index}. {card_text(title)}。 [官方原文]({link})")
+        elements.extend([{"tag": "hr"}, {"tag": "div", "text": {
+            "tag": "lark_md", "content": ("\n" if compact else "\n\n").join(lines)}}])
+    zero = [name for name in EXCHANGES if name in checked and not groups.get(name)]
+    if zero:
+        elements.extend([{"tag": "hr"}, {"tag": "note", "elements": [
+            {"tag": "plain_text", "content": "已查无新增：" + "、".join(zero)}]}])
+    return {"msg_type": "interactive", "card": {
+        "config": {"wide_screen_mode": True},
+        "header": {"template": "blue", "title": {
+            "tag": "plain_text", "content": f"{TITLE}｜{end:%Y-%m-%d}"}},
+        "elements": elements,
+    }}
 
 
 class Oversize(RuntimeError):
@@ -423,8 +446,9 @@ def main():
         print("已经处理该日期的日报")
         return
 
-    rows, successful = fetch_sources(start, end, state.data["watermarks"])
-    groups, unresolved = collect(rows, state.reserved_keys())
+    watermarks = state.data["watermarks"] if url else {}
+    rows, successful = fetch_sources(start, end, watermarks)
+    groups, unresolved = collect(rows, state.reserved_keys() if url else ())
     for item in unresolved:
         print(f"{item['exchange']} {item['id']} {item['reason']}")
     count = sum(map(len, groups.values()))
@@ -433,11 +457,11 @@ def main():
     print(f"保留活动 {count} 条，待验证 {len(unresolved)} 条，补采 {late} 条")
 
     if count:
-        payload = payload_for(start, end, groups)
+        payload = payload_for(start, end, groups, checked=successful)
         try:
             data = encode_payload(payload, secret)
         except Oversize:
-            payload = payload_for(start, end, groups, compact=True)
+            payload = payload_for(start, end, groups, compact=True, checked=successful)
             data = encode_payload(payload, secret)
         if url is None:
             print(data.decode())
