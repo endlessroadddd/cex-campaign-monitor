@@ -451,7 +451,7 @@ def fetch_bitunix(get, start, end):
 
 
 def fetch_deepcoin(get, start, end):
-    raise PartialCoverage("Deepcoin 官网拒绝访问，旧公告接口尚未确认自动采集许可", [])
+    raise PartialCoverage("Deepcoin 新官网返回 403；服务条款 2.3 要求自动采集取得书面许可", [])
 
 
 def paginate(fetch_page, start, end):
