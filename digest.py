@@ -131,6 +131,27 @@ class BinanceCatalog(HTMLParser):
         return next(iter(matches)) if len(matches) == 1 else None
 
 
+def load_binance_catalog():
+    catalog = BinanceCatalog()
+    query = urlencode({"type": 1, "catalogId": 93, "pageNo": 1, "pageSize": 50})
+    endpoint = f"{BINANCE}/bapi/composite/v1/public/cms/article/list/query?{query}"
+    try:
+        response = json.loads(http(endpoint))
+        for section in response["data"]["catalogs"]:
+            for article in section["articles"]:
+                code = article["code"]
+                if re.fullmatch(r"[0-9a-f]{32}", code):
+                    href = f"{BINANCE}/en/support/announcement/detail/{code}"
+                    catalog.links[normalize(article["title"])].add(href)
+    except (RuntimeError, ValueError, KeyError, TypeError):
+        print("币安官方公告 JSON 目录读取失败，尝试公告网页")
+    try:
+        catalog.feed(http(f"{BINANCE}/en/support/announcement/list/93").decode())
+    except (RuntimeError, UnicodeError):
+        print("币安官方公告网页读取失败")
+    return catalog
+
+
 def owned_link(url, domains, accounts):
     parsed = urlsplit(url)
     if (parsed.scheme != "https" or not parsed.hostname or parsed.username
@@ -188,11 +209,7 @@ def collect(rows):
         name, title, link = candidate
         if link is None:
             if catalog is None:
-                catalog = BinanceCatalog()
-                try:
-                    catalog.feed(http(f"{BINANCE}/en/support/announcement/list/93").decode())
-                except (RuntimeError, UnicodeError):
-                    print("币安官方公告目录读取失败")
+                catalog = load_binance_catalog()
             link = catalog.resolve(row.get("en") or "")
             if not link:
                 missing += 1
