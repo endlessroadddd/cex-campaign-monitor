@@ -43,7 +43,7 @@ CAMPAIGN = re.compile(r"活动|campaign|promotion|event", re.I)
 EXCLUDED = re.compile(
     r"活动结果|竞赛结果|获奖名单|得奖名单|得獎名單|奖励发放公告|獎勵發放公告|奖励(?:已|已完成|发放完毕)|"
     r"winners? announcement|rewards? (?:have been |successfully )?distributed|"
-    r"campaign results|competition results|系统维护|充提暂停|提现暂停|下架|下线|下線|研究院|月报|周报|利率调整|费率时间周期调整|合约参数|暂停公告|"
+    r"campaign results|competition results|系统维护|充提暂停|提现暂停|下架|下线|下線|研究院|月报|周报|NFT.{0,24}迁移|代币迁移|nft migration|token migration|P2P.{0,20}支持哪些|利率调整|费率时间周期调整|合约参数|暂停公告|"
     r"scheduled maintenance|delisting|暂停(?:充提|提现)", re.I
 )
 ARTICLE = re.compile(r"/en/support/announcement/detail/[0-9a-f]{32}$")

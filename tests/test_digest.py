@@ -61,6 +61,15 @@ class DigestTests(unittest.TestCase):
         groups, _ = digest.collect([listing])
         self.assertIn("5,000 USDT", groups["Bybit"][0]["title"])
 
+    def test_migration_and_faq_are_not_campaigns(self):
+        migration = row("Gate", 8, "Gate NFT 迁移至 Gate Layer 的公告",
+                        "https://www.gate.com/announcements/article/8",
+                        IN_WINDOW, desc="符合条件地址将按快照记录自动空投对应 NFT。")
+        faq = row("OKX", 9, "P2P交易支持哪些法定货币？", "https://www.okx.com/help/faq",
+                  IN_WINDOW, desc="商家交易享零手续费。")
+        groups, _ = digest.collect([migration, faq])
+        self.assertFalse(groups)
+
     def test_release_window_uses_publication_time(self):
         in_window = row("Gate", 1, "交易奖励", "https://www.gate.com/announcements/article/1",
                         IN_WINDOW, activity_start="2026-12-10T00:00:00Z")
