@@ -29,7 +29,8 @@ class DigestTests(unittest.TestCase):
             {"data": {"pageCount": 1, "results": [
                 {"id": 17827791540193, "routerUrl": "/announcements/17827791540193",
                  "title": "Build a Better MEXC: Share Your Ideas & Win Up to 2,100 USDT",
-                 "createdAt": IN_WINDOW}]}}
+                 "createdAt": IN_WINDOW}]}},
+            *[{"data": {"pageCount": 0, "results": []}} for _ in range(3)]
         ])
         groups, missing = digest.collect(fetch_mexc(get, START, END))
         self.assertFalse(missing)

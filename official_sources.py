@@ -176,17 +176,15 @@ def fetch_mexc(get, start, end):
     base = host + "/help/announce/api/en-US/section/"
     campaigns = []
     failures = []
+    # The official section identifiers also allow direct access if the index is unavailable.
+    ids = {"Latest Events": 15425930840825, "MX Exclusives": 15425930840819,
+           "0 Fees": 15425930840843, "New Listings": 15425930840821}
     try:
         sections = get(base + "360000254192/sections", as_json=True)["data"]
-        ids = {x["name"]: x["id"] for x in sections}
-        if "Latest Events" not in ids:
-            failures.append("最新活动分类")
+        ids.update({x["name"]: x["id"] for x in sections})
     except (RuntimeError, ValueError, TypeError, KeyError):
-        ids = {}
-        failures.append("分类目录")
+        print("MEXC 分类目录不可用，直接读取官方栏目")
     for name in ("Latest Events", "MX Exclusives", "0 Fees", "New Listings"):
-        if name not in ids:
-            continue
         def page(n):
             endpoint = f"{base}{ids[name]}/articles?page={n}&perPage=20"
             data = get(endpoint, as_json=True)["data"]
