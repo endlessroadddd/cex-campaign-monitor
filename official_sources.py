@@ -148,12 +148,42 @@ def fetch_bybit(get, start, end):
         raise
 
 
+def mexc_activity_pages(get, start, end):
+    host = "https://www.mexc.com"
+    rows = []
+    for status in ("upcoming", "ongoing"):
+        try:
+            html = get(f"{host}/announcements/latest-events/{status}").decode()
+            fragments = []
+            for marker in re.finditer(r"self\.__next_f\.push\(\[1,", html):
+                chunk = json.JSONDecoder().raw_decode(html[marker.end():])[0]
+                fragments.append(chunk)
+            articles = script_object("".join(fragments), r'"_sectionArticles":\s*')
+            for x in articles:
+                published = x.get("publishTime") or x["displayTime"]
+                if start <= stamp(published) < end:
+                    dates = x.get("activityData") or {}
+                    rows.append(row("MEXC", x["id"], x["title"], f"{host}/announcements/{x['id']}",
+                                    published, "Latest Events", activity_start=dates.get("startTime"),
+                                    activity_end=dates.get("endTime"), desc=x.get("description")))
+        except (RuntimeError, ValueError, KeyError, TypeError) as error:
+            print(f"MEXC 官方活动页 {status} 不可用（{type(error).__name__}）")
+    return rows
+
+
 def fetch_mexc(get, start, end):
     host = "https://www.mexc.com"
     base = host + "/help/announce/api/en-US/section/"
-    sections = get(base + "360000254192/sections", as_json=True)["data"]
-    ids = {x["name"]: x["id"] for x in sections}
     campaigns = []
+    failures = []
+    try:
+        sections = get(base + "360000254192/sections", as_json=True)["data"]
+        ids = {x["name"]: x["id"] for x in sections}
+        if "Latest Events" not in ids:
+            failures.append("最新活动分类")
+    except (RuntimeError, ValueError, TypeError, KeyError):
+        ids = {}
+        failures.append("分类目录")
     for name in ("Latest Events", "MX Exclusives", "0 Fees", "New Listings"):
         if name not in ids:
             continue
@@ -163,9 +193,13 @@ def fetch_mexc(get, start, end):
             rows = [row("MEXC", x["id"], x["title"], urljoin(host, x["routerUrl"]),
                         x["createdAt"], name, pinned=bool(x.get("top"))) for x in data["results"]]
             return Page(rows, n < int(data["pageCount"]))
-        campaigns.extend(paginate(page, start, end))
-    if "Latest Events" not in ids:
-        raise ValueError("MEXC 活动分类缺失")
+        try:
+            campaigns.extend(paginate(page, start, end))
+        except (RuntimeError, ValueError, TypeError, KeyError):
+            failures.append(name)
+    if failures:
+        campaigns.extend(mexc_activity_pages(get, start, end))
+        raise PartialCoverage(f"MEXC 部分栏目采集失败：{', '.join(failures)}；保留已取得数据", campaigns)
     return campaigns
 
 
