@@ -368,7 +368,7 @@ def card_text(text):
     return re.sub(r"([\\*`_~\[\]{}])", r"\\\1", safe)
 
 
-def payload_for(start, end, groups, compact=False, checked=()):
+def payload_for(start, end, groups, compact=False, checked=(), incomplete=()):
     total = sum(map(len, groups.values()))
     active = sum(bool(group) for group in groups.values())
     elements = [
@@ -398,6 +398,11 @@ def payload_for(start, end, groups, compact=False, checked=()):
     if zero:
         elements.extend([{"tag": "hr"}, {"tag": "note", "elements": [
             {"tag": "plain_text", "content": "已查无新增：" + "、".join(zero)}]}])
+    uncertain = [name for name in EXCHANGES if name in incomplete and not groups.get(name)]
+    if uncertain:
+        elements.extend([{"tag": "hr"}, {"tag": "note", "elements": [
+            {"tag": "plain_text", "content":
+             "暂未检出：" + "、".join(uncertain) + "（来源未覆盖完整，不能确认无新增）"}]}])
     return {"msg_type": "interactive", "card": {
         "config": {"wide_screen_mode": True},
         "header": {"template": "blue", "title": {
@@ -606,13 +611,15 @@ def main():
 
     if count:
         checked = successful.keys() - {item["exchange"] for item in unresolved}
-        payload = payload_for(start, end, groups, checked=checked)
+        incomplete = EXCHANGES.keys() - checked
+        payload = payload_for(start, end, groups, checked=checked, incomplete=incomplete)
         # Reserve room for the signature fields without storing any group's secret.
         signature_overhead = "size-check" if args.send else ""
         try:
             encode_payload(payload, signature_overhead)
         except Oversize:
-            payload = payload_for(start, end, groups, compact=True, checked=checked)
+            payload = payload_for(start, end, groups, compact=True, checked=checked,
+                                  incomplete=incomplete)
             encode_payload(payload, signature_overhead)
         if not args.send:
             print(encode_payload(payload, "").decode())

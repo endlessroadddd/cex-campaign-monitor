@@ -146,6 +146,17 @@ class DigestTests(unittest.TestCase):
         self.assertIn(r"\*\*活动\*\*", elements[2]["text"]["content"])
         self.assertEqual(elements[-1]["elements"][0]["content"], "已查无新增：OKX、Bybit、Deepcoin")
 
+    def test_card_separates_unverified_sources_from_checked_zero(self):
+        activity = row("Gate", 7, "Gate 交易赛奖励", "https://www.gate.com/announcements/article/7",
+                       IN_WINDOW)
+        groups, _ = digest.collect([activity])
+        card = digest.payload_for(START, END, groups, checked={"Binance", "Gate"},
+                                  incomplete={"MEXC", "Bitunix", "Deepcoin"})
+        notes = [part["elements"][0]["content"] for part in card["card"]["elements"]
+                 if part["tag"] == "note"]
+        self.assertEqual(notes, ["已查无新增：Binance",
+                                 "暂未检出：MEXC、Bitunix、Deepcoin（来源未覆盖完整，不能确认无新增）"])
+
     def test_empty_digest_never_sends(self):
         state = Mock()
         state.data = {"days": {}, "watermarks": {}, "unresolved": []}
