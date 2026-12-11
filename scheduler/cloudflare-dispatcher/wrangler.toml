@@ -1,6 +1,7 @@
 name = "cex-campaign-dispatcher"
 main = "worker.js"
 compatibility_date = "2026-12-11"
+workers_dev = false
 
 # Four independent dispatch attempts around 09:00 Beijing time (UTC+8).
 # A single cron expression uses one Cloudflare Cron Trigger slot.
