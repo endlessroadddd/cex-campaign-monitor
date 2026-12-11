@@ -3,10 +3,9 @@ name: Lark 交易所运营活动日报
 on:
   schedule:
     - cron: '0 1 * * *'
-    # GitHub can delay or drop runs at the top of an hour. These retries
-    # share the same daily receipt and cannot send a second digest.
-    - cron: '17 1 * * *'
-    - cron: '43 1 * * *'
+    # Hourly watchdog: if the 09:00 run is delayed or dropped, a later run
+    # sends the same daily window. The saved receipt prevents duplicate posts.
+    - cron: '15 * * * *'
   workflow_dispatch:
     inputs:
       send:
