@@ -579,12 +579,13 @@ def main():
         if receipt:
             if receipt["status"] in ("delivered", "empty"):
                 print("已经处理该日期的日报")
+                return
             elif "targets" in receipt:
                 print("使用已生成的日报，继续处理未完成的群组")
                 deliver_digest(state, receipt, targets)
+                return
             else:
                 raise RuntimeError("当天旧版 Lark 投递状态待核实，停止重复发送")
-            return
         if state.legacy_sent(day):
             print("已经处理该日期的日报")
             return
@@ -632,7 +633,12 @@ def main():
         print("无可推送的新增运营活动，跳过 Lark")
         if not args.send:
             return
-        days[day] = {"status": "empty"}
+        # An empty result with failed sources is not evidence of an empty day.
+        # Leave the date open so a later scheduled run can recover missing data.
+        if set(successful) >= set(FETCHERS) - {"Deepcoin"}:
+            days[day] = {"status": "empty"}
+        else:
+            print("来源覆盖不完整，当天不标记为已处理；后续定时任务继续补查")
 
     for source, watermark in successful.items():
         previous = state.data["watermarks"].get(source)

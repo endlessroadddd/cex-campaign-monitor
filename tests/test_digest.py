@@ -168,7 +168,20 @@ class DigestTests(unittest.TestCase):
             digest.main()
         send.assert_not_called()
         state.save.assert_called_once()
-        self.assertEqual(next(iter(state.data["days"].values())), {"status": "empty"})
+        self.assertEqual(state.data["days"], {})
+
+    def test_mexc_official_api_recovers_article_when_sections_fail(self):
+        def get(url, as_json=False):
+            if "api/v3/announcements" in url:
+                return {"code": 0, "data": [{"totalPage": 1, "details": [
+                    {"title": "MEXC Trading Competition: Win 100 USDT",
+                     "url": "https://www.mexc.com/announcements/article/competition-42",
+                     "postTime": 1796729571000}]}]}
+            raise RuntimeError("HTTP 403")
+        from official_sources import PartialCoverage
+        with self.assertRaises(PartialCoverage) as context, patch("sys.stdout", new_callable=StringIO):
+            fetch_mexc(get, START, END)
+        self.assertEqual(context.exception.rows[0]["no"], "MEXC:42")
 
 
 class MultiGroupDeliveryTests(unittest.TestCase):

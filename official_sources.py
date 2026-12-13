@@ -142,8 +142,8 @@ def fetch_bybit(get, start, end):
                         activity_end=x.get("endDateTimestamp")) for x in records]
             return Page(rows, n * 50 < int(data["result"]["total"]))
         campaigns = paginate(public, start, end)
-    except (RuntimeError, ValueError, KeyError, TypeError):
-        print("Bybit 公告 API 不可用，使用官网公告索引")
+    except (RuntimeError, ValueError, KeyError, TypeError) as error:
+        print(f"Bybit 公告 API 不可用（{type(error).__name__}），使用官网公告索引")
         campaigns = []
 
     def website(n):
@@ -214,7 +214,22 @@ def fetch_mexc(get, start, end):
             failures.append(name)
     if failures:
         campaigns.extend(mexc_activity_pages(get, start, end))
-        raise PartialCoverage(f"MEXC 部分栏目采集失败：{', '.join(failures)}；保留已取得数据", campaigns)
+        try:
+            def announcements(n):
+                data = get("https://api.mexc.com/api/v3/announcements?" +
+                           urlencode(dict(language="en-US", page=n, limit=100)), as_json=True)
+                if data.get("code") != 0:
+                    raise ValueError("MEXC 公告 API 返回错误")
+                section = data["data"][0]
+                items = section["details"]
+                rows = [row("MEXC", x["url"].rstrip("/").split("-")[-1], x["title"],
+                            x["url"], x["postTime"], "All Announcements") for x in items]
+                return Page(rows, n < int(section["totalPage"]))
+            campaigns.extend(paginate(announcements, start, end))
+            print("MEXC 已用官方公告 API 补查")
+        except (RuntimeError, ValueError, KeyError, TypeError, IndexError) as error:
+            print(f"MEXC 官方公告 API 补查失败（{type(error).__name__}）")
+        raise PartialCoverage(f"MEXC 部分栏目采集失败：{', '.join(failures)}；已保留补查结果，活动页覆盖仍待核实", campaigns)
     return campaigns
 
 
