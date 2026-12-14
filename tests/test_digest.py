@@ -136,6 +136,17 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(total, 1)
         self.assertEqual(rows[0], {"articleId": 42, "title": "BingX 限時空投", "createTime": IN_WINDOW})
 
+    def test_bingx_and_kucoin_campaigns_appear_in_daily_groups(self):
+        bingx = row("BingX", 42, "BingX 交易賽瓜分 10,000 USDT",
+                    "https://bingx.com/zh-tc/support/articles/42", IN_WINDOW, "latest-events")
+        kucoin = row("KuCoin", 43, "KuCoin 年度合約大賽，瓜分 1,500,000 USDT",
+                     "https://www.kucoin.com/announcement/contest-43", IN_WINDOW, "activities")
+        groups, unresolved = digest.collect([bingx, kucoin])
+        self.assertEqual(set(groups), {"BingX", "KuCoin"})
+        self.assertFalse(unresolved)
+        self.assertIn("BingX", digest.FETCHERS)
+        self.assertIn("KuCoin", digest.FETCHERS)
+
     def test_card_section_and_only_checked_zero_sources(self):
         activity = row("Bitunix", 9, "空投 **活动**", "https://support.bitunix.com/hc/en-us/articles/9", IN_WINDOW)
         groups, _ = digest.collect([activity])

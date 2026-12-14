@@ -32,6 +32,8 @@ EXCHANGES = {
     "Gate": (("gate ", "gate.io "), ("gate.com", "gate.io"), ("gate", "gate_io")),
     "MEXC": (("mexc ",), ("mexc.com",), ("mexcofficial",)),
     "Bitget": (("bitget ",), ("bitget.com",), ("bitgetglobal",)),
+    "BingX": (("bingx ",), ("bingx.com",), ("bingx",)),
+    "KuCoin": (("kucoin ",), ("kucoin.com",), ("kucoin",)),
     "Bitunix": (("bitunix ",), ("bitunix.com",), ("bitunixofficial",)),
     "Deepcoin": (("deepcoin ",), ("deepcoin.com", "deepcoin.zendesk.com"), ("deepcoin_news",)),
 }

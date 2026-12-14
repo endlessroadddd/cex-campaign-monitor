@@ -492,5 +492,6 @@ def paginate(fetch_page, start, end):
 FETCHERS = {
     "Binance": fetch_binance, "OKX": fetch_okx, "Bybit": fetch_bybit,
     "Gate": fetch_gate, "MEXC": fetch_mexc, "Bitget": fetch_bitget,
+    "BingX": fetch_bingx, "KuCoin": fetch_kucoin,
     "Bitunix": fetch_bitunix, "Deepcoin": fetch_deepcoin,
 }
