@@ -105,7 +105,21 @@ class DigestTests(unittest.TestCase):
                         IN_WINDOW, activity_start="2026-12-10T00:00:00Z")
         boundary = row("Gate", 2, "交易奖励", "https://www.gate.com/announcements/article/2", END.isoformat())
         self.assertEqual(paginate(lambda _: Page([in_window, boundary], False), START, END), [in_window])
-        self.assertEqual(digest.window(datetime(2026, 12, 9, 1, 25, tzinfo=timezone.utc)), (START, END))
+        self.assertEqual(digest.window(datetime(2026, 12, 9, 1, 25, tzinfo=timezone.utc)),
+                         (datetime.fromisoformat("2026-12-08T00:00:00+08:00"),
+                          datetime.fromisoformat("2026-12-09T00:00:00+08:00")))
+
+    def test_weekend_looks_back_three_complete_beijing_days(self):
+        cases = (
+            ("2026-12-12T01:00:00+00:00", "2026-12-09T00:00:00+08:00", "2026-12-12T00:00:00+08:00"),
+            ("2026-12-13T01:00:00+00:00", "2026-12-10T00:00:00+08:00", "2026-12-13T00:00:00+08:00"),
+            ("2026-12-14T01:00:00+00:00", "2026-12-13T00:00:00+08:00", "2026-12-14T00:00:00+08:00"),
+            ("2026-12-14T00:59:00+00:00", "2026-12-10T00:00:00+08:00", "2026-12-13T00:00:00+08:00"),
+        )
+        for run, begin, end in cases:
+            with self.subTest(run=run):
+                self.assertEqual(digest.window(datetime.fromisoformat(run)),
+                                 (datetime.fromisoformat(begin), datetime.fromisoformat(end)))
 
     @patch("digest.time.sleep")
     @patch("digest.http", side_effect=[b'{"code":11232}\n200', b'{"code":0}\n200'])

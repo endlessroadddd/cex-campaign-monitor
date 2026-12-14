@@ -89,10 +89,13 @@ def http(url, body=None, read_only=False):
 
 
 def window(at):
-    end = at.astimezone(BEIJING).replace(hour=9, minute=0, second=0, microsecond=0)
-    if at < end:
-        end -= timedelta(days=1)
-    return end - timedelta(days=1), end
+    local = at.astimezone(BEIJING)
+    report_day = local.date()
+    if local.hour < 9:
+        report_day -= timedelta(days=1)
+    end = datetime.combine(report_day, datetime.min.time(), BEIJING)
+    lookback_days = 3 if report_day.weekday() >= 5 else 1
+    return end - timedelta(days=lookback_days), end
 
 
 def fetch_news(start, end):
@@ -114,7 +117,7 @@ def fetch_news(start, end):
             break
         seen.add(cursor)
         params["before"] = cursor
-    raise RuntimeError("方程式新闻分页异常，无法确认完整的 24 小时窗口")
+    raise RuntimeError("方程式新闻分页异常，无法确认完整的统计窗口")
 
 
 def normalize(value):
@@ -212,7 +215,7 @@ def fetch_sources(start, end, watermarks):
             begin = start
             if last is not None:
                 overlap = datetime.fromisoformat(last) - timedelta(hours=2)
-                begin = max(end - timedelta(days=2), min(start, overlap))
+                begin = max(end - timedelta(days=4), min(start, overlap))
             futures[name] = pool.submit(job, begin)
         for name, future in futures.items():
             try:
