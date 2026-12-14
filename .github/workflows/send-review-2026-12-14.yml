@@ -1,0 +1,26 @@
+name: 发送 12 月 14 日竞品回顾
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lark-exchange-digest
+  cancel-in-progress: false
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: 发送已确认文案
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LARK_WEBHOOK_URLS: ${{ secrets.LARK_WEBHOOK_URL2 }}
+          LARK_SIGNING_SECRETS: ${{ secrets.LARK_SIGNING_SECRETS }}
+        run: python3 send_review_2026_12_14.py
