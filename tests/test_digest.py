@@ -121,6 +121,14 @@ class DigestTests(unittest.TestCase):
                 self.assertEqual(digest.window(datetime.fromisoformat(run)),
                                  (datetime.fromisoformat(begin), datetime.fromisoformat(end)))
 
+    def test_weekend_recap_can_repeat_previous_daily_activity(self):
+        state = Mock()
+        state.reserved_keys.return_value = {"id:Gate:42"}
+        weekday_start, weekday_end = digest.window(datetime.fromisoformat("2026-12-14T01:00:00+00:00"))
+        weekend_start, weekend_end = digest.window(datetime.fromisoformat("2026-12-13T01:00:00+00:00"))
+        self.assertEqual(digest.delivered_keys_for_window(state, weekday_start, weekday_end), {"id:Gate:42"})
+        self.assertEqual(digest.delivered_keys_for_window(state, weekend_start, weekend_end), ())
+
     @patch("digest.time.sleep")
     @patch("digest.http", side_effect=[b'{"code":11232}\n200', b'{"code":0}\n200'])
     def test_lark_retries_explicit_throttle(self, post, _sleep):

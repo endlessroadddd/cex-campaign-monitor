@@ -98,6 +98,11 @@ def window(at):
     return end - timedelta(days=lookback_days), end
 
 
+def delivered_keys_for_window(state, start, end):
+    # A weekend recap intentionally repeats activities from the previous days.
+    return () if end - start > timedelta(days=1) else state.reserved_keys()
+
+
 def fetch_news(start, end):
     seen = set()
     params = {"limit": 50}
@@ -381,6 +386,9 @@ def payload_for(start, end, groups, compact=False, checked=(), incomplete=()):
             f"**{total} 条活动 · {active} 家交易所**\n"
             f"{start:%m/%d %H:%M} — {end:%m/%d %H:%M}（北京时间）"}}
     ]
+    if end - start > timedelta(days=1):
+        elements.append({"tag": "note", "elements": [
+            {"tag": "plain_text", "content": "周末回顾前 3 天；部分活动可能已在此前日报出现"}]})
     if any(datetime.fromisoformat(item["published"]) < start
            for group in groups.values() for item in group):
         elements.append({"tag": "note", "elements": [
@@ -607,7 +615,7 @@ def main():
         rows = [item for item in rows if item.get("publication_basis") != "first_seen"
                 or item["no"] not in previous_ids]
         print(f"Bitunix 活动中心首次发现：{len(seen_ids - set(previous_ids))} 条")
-    groups, unresolved = collect(rows, state.reserved_keys() if args.send else ())
+    groups, unresolved = collect(rows, delivered_keys_for_window(state, start, end) if args.send else ())
     for item in unresolved:
         print(f"{item['exchange']} {item['id']} {item['reason']}")
     count = sum(map(len, groups.values()))
